@@ -53,12 +53,14 @@ endif()
 
 # ---------------------------------------------------------------------------
 # The library: all project code lives here; tests, benchmarks and the demo
-# link against it. Header-only for now (INTERFACE); it becomes a normal
-# library as soon as the first file in src/ exists (Part 1).
+# link against it.
 # ---------------------------------------------------------------------------
-add_library(lsi INTERFACE)
-target_include_directories(lsi INTERFACE ${PROJECT_SOURCE_DIR}/include)
-target_link_libraries(lsi INTERFACE Threads::Threads lsi_compile_options)
+add_library(lsi STATIC
+        src/tokenizer.cpp
+        src/segment.cpp
+        src/scoring.cpp)
+target_include_directories(lsi PUBLIC ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(lsi PUBLIC Threads::Threads lsi_compile_options)
 
 # ---------------------------------------------------------------------------
 # Tests
