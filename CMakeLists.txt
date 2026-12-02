@@ -58,7 +58,8 @@ endif()
 add_library(lsi STATIC
         src/tokenizer.cpp
         src/segment.cpp
-        src/scoring.cpp)
+        src/scoring.cpp
+        src/snapshot.cpp)
 target_include_directories(lsi PUBLIC ${PROJECT_SOURCE_DIR}/include)
 target_link_libraries(lsi PUBLIC Threads::Threads lsi_compile_options)
 

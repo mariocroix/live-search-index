@@ -1,12 +1,12 @@
 #include "lsi/scoring.hpp"
 #include "lsi/segment.hpp"
 #include "lsi/tokenizer.hpp"
+#include "support/brute_force_search.hpp"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <cmath>
-#include <map>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -18,6 +18,8 @@ using lsi::SearchHit;
 using lsi::Segment;
 using lsi::inverse_document_frequency;
 using lsi::search_single_segment;
+using lsi_test::brute_force_search;
+using lsi_test::ids_of;
 
 namespace {
 
@@ -27,14 +29,6 @@ Segment build_example_segment() {
         Document{2, "lock-free queue"},
         Document{3, "concurrent map and concurrent queue"},
     });
-}
-
-std::vector<DocumentId> ids_of(const std::vector<SearchHit>& hits) {
-    std::vector<DocumentId> ids;
-    for (const SearchHit& hit : hits) {
-        ids.push_back(hit.document_id);
-    }
-    return ids;
 }
 
 }  // namespace
@@ -104,67 +98,6 @@ TEST(SearchSingleSegment, FindsTheMarkerWordsAsWholeWords) {
     EXPECT_TRUE(search_single_segment(segment, "alpha-5 AND beta-4", 10).empty());
     EXPECT_TRUE(search_single_segment(segment, "alpha", 10).empty());
 }
-
-// --------------------------------------------------------------------------
-// Brute force: no index at all. Read every document, count its words, keep
-// the ones that contain every query word, score them with the same formula.
-// This is the seed of the Part 4 checker.
-// --------------------------------------------------------------------------
-namespace {
-
-std::vector<SearchHit> brute_force_search(const std::vector<Document>& documents,
-                                          const std::string& query, std::size_t k) {
-    const std::vector<std::string> words = lsi::parse_query(query);
-    if (words.empty()) {
-        return {};
-    }
-
-    std::vector<std::map<std::string, std::uint32_t>> counts_per_document;
-    for (const Document& document : documents) {
-        std::map<std::string, std::uint32_t> counts;
-        for (const std::string& word : lsi::tokenize(document.text)) {
-            ++counts[word];
-        }
-        counts_per_document.push_back(std::move(counts));
-    }
-
-    std::vector<double> word_weights;
-    for (const std::string& word : words) {
-        std::size_t documents_with_word = 0;
-        for (const auto& counts : counts_per_document) {
-            documents_with_word += counts.count(word);
-        }
-        if (documents_with_word == 0) {
-            return {};
-        }
-        word_weights.push_back(inverse_document_frequency(documents.size(), documents_with_word));
-    }
-
-    std::vector<SearchHit> hits;
-    for (std::size_t index = 0; index < documents.size(); ++index) {
-        const auto& counts = counts_per_document[index];
-        double score = 0.0;
-        bool has_every_word = true;
-        for (std::size_t word_index = 0; word_index < words.size(); ++word_index) {
-            const auto found = counts.find(words[word_index]);
-            if (found == counts.end()) {
-                has_every_word = false;
-                break;
-            }
-            score += static_cast<double>(found->second) * word_weights[word_index];
-        }
-        if (has_every_word) {
-            hits.push_back(SearchHit{documents[index].id, score});
-        }
-    }
-    std::sort(hits.begin(), hits.end(), lsi::ranks_before);
-    if (hits.size() > k) {
-        hits.resize(k);
-    }
-    return hits;
-}
-
-}  // namespace
 
 TEST(SearchSingleSegment, AgreesWithBruteForceOnRandomDocuments) {
     const std::vector<std::string> vocabulary = {"alpha", "beta", "gamma", "delta", "queue",
