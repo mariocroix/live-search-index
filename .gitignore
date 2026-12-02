@@ -1,0 +1,11 @@
+# Build output
+build/
+cmake-build-*/
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+
+# CPM download cache (if CPM_SOURCE_CACHE points inside the project)
+.cpm-cache/
