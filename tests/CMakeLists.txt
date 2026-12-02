@@ -14,7 +14,8 @@ foreach(test_name
         tokenizer_test
         segment_test
         scoring_test
-        snapshot_test)
+        snapshot_test
+        cow_index_test)
     add_executable(${test_name} ${test_name}.cpp)
     target_link_libraries(${test_name} PRIVATE lsi GTest::gtest_main)
     gtest_discover_tests(${test_name} PROPERTIES TIMEOUT 60)
