@@ -1,5 +1,6 @@
 #include "lsi/cow_index.hpp"
 
+#include <algorithm>
 #include <stdexcept>
 #include <utility>
 
@@ -8,8 +9,11 @@ namespace lsi {
 CowIndex::CowIndex(CowIndexOptions options)
     : options_(std::move(options)), current_snapshot_(Snapshot::empty()) {
     refresh_thread_ = std::thread([this] { refresh_loop(); });
+    merger_thread_ = std::thread([this] { merge_loop(); });
 }
 
+// Stops the refresh thread first (it publishes what is still pending),
+// then closes the merger's queue so the merger thread ends too.
 CowIndex::~CowIndex() {
     {
         std::lock_guard lock(pending_mutex_);
@@ -17,6 +21,8 @@ CowIndex::~CowIndex() {
     }
     refresh_wakeup_.notify_one();
     refresh_thread_.join();
+    merge_requests_.close();
+    merger_thread_.join();
 }
 
 // ------------------------------------------------------------------ writers
@@ -84,24 +90,79 @@ void CowIndex::refresh_loop() {
     }
 }
 
+// Builds the next snapshot from the current one plus the batch, and
+// publishes it. publish_mutex_ is held the whole time so the merger cannot
+// publish in between (its work would be lost). Then wakes the merger.
 void CowIndex::build_and_publish(const std::vector<Change>& batch) {
-    // Only this thread ever builds or publishes, so nobody can publish
-    // between this load and the store below.
-    const std::shared_ptr<const Snapshot> current = current_snapshot();
-    std::shared_ptr<const Snapshot> next = current->with_changes(batch);
-    const Version next_version = next->version();
+    Version next_version = 0;
+    {
+        std::lock_guard publish_lock(publish_mutex_);
+        const std::shared_ptr<const Snapshot> current = current_snapshot();
+        std::shared_ptr<const Snapshot> next = current->with_changes(batch);
+        next_version = next->version();
 
-    if (options_.before_publish) {
-        options_.before_publish(next_version);
+        if (options_.before_publish) {
+            options_.before_publish(next_version);
+        }
+        std::atomic_store(&current_snapshot_, std::move(next));
     }
-
-    std::atomic_store(&current_snapshot_, std::move(next));
+    if (options_.enable_merging) {
+        merge_requests_.try_push(0);  // never waits: if a request is already queued, that's enough
+    }
 
     {
         std::lock_guard lock(visible_mutex_);
         visible_version_ = next_version;
     }
     visible_changed_.notify_all();
+}
+
+// ------------------------------------------------------------ merger thread
+
+// Sleeps until the refresh thread signals a new snapshot, then merges as
+// long as there is something to merge. Ends when the queue is closed.
+void CowIndex::merge_loop() {
+    while (merge_requests_.pop()) {
+        while (merge_once()) {
+        }
+    }
+}
+
+// One merge: picks segments from the current snapshot (the "base"), builds
+// the merged segment WITHOUT any lock (the slow part: searches and the
+// refresh thread keep going), then under publish_mutex_ installs it into
+// the snapshot that is current NOW, carrying over deletions made meanwhile.
+// Returns false if there was nothing to merge.
+bool CowIndex::merge_once() {
+    const std::shared_ptr<const Snapshot> base = current_snapshot();
+    const std::vector<std::shared_ptr<const Segment>> inputs =
+        choose_segments_to_merge(*base, options_.max_segments);
+    if (inputs.empty()) {
+        return false;
+    }
+
+    merge_in_progress_ = true;
+    std::vector<SegmentPart> parts;
+    for (const SegmentView& view : base->segments()) {
+        if (std::find(inputs.begin(), inputs.end(), view.segment) != inputs.end()) {
+            parts.push_back(SegmentPart{view.segment.get(), view.deleted.get()});
+        }
+    }
+    auto merged = std::make_shared<const Segment>(Segment::merge(parts));
+
+    if (options_.before_merge_install) {
+        options_.before_merge_install();
+    }
+
+    {
+        std::lock_guard publish_lock(publish_mutex_);
+        const std::shared_ptr<const Snapshot> current = current_snapshot();
+        std::atomic_store(&current_snapshot_,
+                          current->with_merged_segment(*base, inputs, std::move(merged)));
+    }
+    merges_completed_.fetch_add(1);
+    merge_in_progress_ = false;
+    return true;
 }
 
 // ---------------------------------------------------------- waiting for it

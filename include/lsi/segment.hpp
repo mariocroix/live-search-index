@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace lsi {
@@ -42,12 +43,26 @@ struct Match {
     std::vector<std::uint32_t> term_frequencies;
 };
 
+class Segment;
+
+// One input of Segment::merge: a segment and the ids deleted in it.
+struct SegmentPart {
+    const Segment* segment = nullptr;
+    const std::unordered_set<DocumentId>* deleted = nullptr;
+};
+
 class Segment {
 public:
     // Builds the index of `documents`.
     // Precondition: no document id appears twice -- otherwise throws
     // std::invalid_argument and builds nothing.
     static Segment build(const std::vector<Document>& documents);
+
+    // Builds one segment from the live documents of several segments: copies
+    // every posting whose document is not deleted, then sorts each list.
+    // The texts are not needed. Used by the background merger.
+    // Precondition: a live id is in at most one part.
+    static Segment merge(const std::vector<SegmentPart>& parts);
 
     // Copying a whole index by accident would be slow: only moves allowed.
     Segment(const Segment&) = delete;

@@ -28,6 +28,7 @@ struct CheckedWorkload {
     int searcher_count = 4;
     int changes_per_writer = 3000;
     lsi::DocumentId id_count = 200;  // all writers share these ids
+    std::chrono::microseconds pause_between_changes{0};  // > 0 makes the run last longer
 };
 
 // Runs the writers and searchers together until the writers are done,
@@ -58,6 +59,9 @@ inline lsi::CheckReport run_checked_workload(lsi::SearchIndex& index, const Chec
                     case 0: recording.add_document(id, text); break;
                     case 1: recording.update_document(id, text); break;
                     default: recording.delete_document(id); break;
+                }
+                if (workload.pause_between_changes.count() > 0) {
+                    std::this_thread::sleep_for(workload.pause_between_changes);
                 }
             }
             writers_done.fetch_add(1);

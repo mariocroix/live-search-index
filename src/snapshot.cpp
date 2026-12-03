@@ -121,6 +121,85 @@ std::shared_ptr<const Snapshot> Snapshot::with_changes(const std::vector<Change>
         new Snapshot(std::move(new_segments), changes.back().sequence_number));
 }
 
+// For each input: finds its view in `base` and in this snapshot. An id that
+// was live in `base` but is deleted now (or whose whole segment is gone
+// now) was changed during the merge, so it is deleted in `merged` as well.
+// Then copies every other segment and puts the merged one where the first
+// input was.
+std::shared_ptr<const Snapshot> Snapshot::with_merged_segment(
+    const Snapshot& base, const std::vector<std::shared_ptr<const Segment>>& inputs,
+    std::shared_ptr<const Segment> merged) const {
+    auto find_view = [](const Snapshot& snapshot,
+                        const std::shared_ptr<const Segment>& segment) -> const SegmentView* {
+        for (const SegmentView& view : snapshot.segments_) {
+            if (view.segment == segment) return &view;
+        }
+        return nullptr;
+    };
+
+    auto merged_deleted = std::make_shared<DeletedSet>();
+    for (const std::shared_ptr<const Segment>& input : inputs) {
+        const SegmentView* base_view = find_view(base, input);
+        if (base_view == nullptr) {
+            throw std::invalid_argument("with_merged_segment: input segment not in base");
+        }
+        const SegmentView* current_view = find_view(*this, input);
+        for (const DocumentId id : input->document_ids()) {
+            const bool live_in_base = base_view->deleted->count(id) == 0;
+            const bool live_now = current_view != nullptr && current_view->deleted->count(id) == 0;
+            if (live_in_base && !live_now) {
+                merged_deleted->insert(id);
+            }
+        }
+    }
+
+    std::vector<SegmentView> new_segments;
+    bool merged_placed = false;
+    const SegmentView merged_view{std::move(merged), std::move(merged_deleted)};
+    for (const SegmentView& view : segments_) {
+        const bool is_input = std::find(inputs.begin(), inputs.end(), view.segment) != inputs.end();
+        if (!is_input) {
+            new_segments.push_back(view);
+        } else if (!merged_placed) {
+            if (merged_view.live_document_count() > 0) new_segments.push_back(merged_view);
+            merged_placed = true;
+        }
+    }
+    if (!merged_placed && merged_view.live_document_count() > 0) {
+        new_segments.push_back(merged_view);  // every input was already gone
+    }
+    return std::shared_ptr<const Snapshot>(new Snapshot(std::move(new_segments), version_));
+}
+
+std::vector<std::shared_ptr<const Segment>> choose_segments_to_merge(const Snapshot& snapshot,
+                                                                     std::size_t max_segments) {
+    std::vector<const SegmentView*> views;
+    for (const SegmentView& view : snapshot.segments()) {
+        views.push_back(&view);
+    }
+
+    std::vector<std::shared_ptr<const Segment>> chosen;
+    // Smallest (by live documents) first.
+    std::sort(views.begin(), views.end(), [](const SegmentView* left, const SegmentView* right) {
+        return left->live_document_count() < right->live_document_count();
+    });
+    if (views.size() > max_segments) {
+        const std::size_t to_merge = views.size() - max_segments / 2 + 1;
+        for (std::size_t index = 0; index < to_merge && index < views.size(); ++index) {
+            chosen.push_back(views[index]->segment);
+        }
+    }
+    // Mostly deleted segments are rewritten even if there are few segments.
+    for (const SegmentView* view : views) {
+        const bool mostly_deleted = view->deleted->size() > view->live_document_count();
+        const bool already_chosen = std::find(chosen.begin(), chosen.end(), view->segment) != chosen.end();
+        if (mostly_deleted && !already_chosen) {
+            chosen.push_back(view->segment);
+        }
+    }
+    return chosen;
+}
+
 SearchResult Snapshot::search(std::string_view query, std::size_t k) const {
     SearchResult result;
     result.version = version_;

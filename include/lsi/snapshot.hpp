@@ -61,6 +61,15 @@ public:
     // The new snapshot's version is the last change's sequence number.
     std::shared_ptr<const Snapshot> with_changes(const std::vector<Change>& changes) const;
 
+    // A NEW snapshot where the segments `inputs` are replaced by `merged`.
+    // `merged` was built from `inputs` as they were in `base` (an older or
+    // equal snapshot). Documents deleted in `inputs` since `base` (because of
+    // changes made during the merge) are marked deleted in `merged` too.
+    // The version stays the same: the documents are the same.
+    std::shared_ptr<const Snapshot> with_merged_segment(
+        const Snapshot& base, const std::vector<std::shared_ptr<const Segment>>& inputs,
+        std::shared_ptr<const Segment> merged) const;
+
     // The top k live documents containing every word of `query`, scored
     // with N and df counted over the live documents of THIS snapshot.
     SearchResult search(std::string_view query, std::size_t k) const;
@@ -76,5 +85,12 @@ private:
     Version version_ = 0;
     std::size_t live_document_count_ = 0;
 };
+
+// Which segments the merger should merge now (empty: nothing to do).
+// If there are more than `max_segments`, picks the smallest ones so that
+// about max_segments / 2 remain. A segment with more deleted documents than
+// live ones is always picked, to free the space of the deleted ones.
+std::vector<std::shared_ptr<const Segment>> choose_segments_to_merge(const Snapshot& snapshot,
+                                                                     std::size_t max_segments);
 
 }  // namespace lsi

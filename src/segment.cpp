@@ -1,5 +1,4 @@
 #include "lsi/segment.hpp"
-#include <lsi/types.hpp>
 
 #include "lsi/tokenizer.hpp"
 
@@ -46,6 +45,33 @@ Segment Segment::build(const std::vector<Document>& documents) {
     return segment;
 }
 
+Segment Segment::merge(const std::vector<SegmentPart>& parts) {
+    Segment merged;
+    for (const SegmentPart& part : parts) {
+        for (const DocumentId id : part.segment->document_ids_) {
+            if (part.deleted->count(id) == 0) {
+                merged.document_ids_.push_back(id);
+            }
+        }
+        for (const auto& [word, postings_list] : part.segment->postings_by_word_) {
+            for (const Posting& posting : postings_list) {
+                if (part.deleted->count(posting.document_id) == 0) {
+                    merged.postings_by_word_[word].push_back(posting);
+                }
+            }
+        }
+    }
+
+    std::sort(merged.document_ids_.begin(), merged.document_ids_.end());
+    for (auto& [word, postings_list] : merged.postings_by_word_) {
+        std::sort(postings_list.begin(), postings_list.end(),
+                  [](const Posting& left, const Posting& right) {
+                      return left.document_id < right.document_id;
+                  });
+    }
+    return merged;
+}
+
 const std::vector<Posting>* Segment::postings(const std::string& word) const {
     const auto found = postings_by_word_.find(word);
     return found == postings_by_word_.end() ? nullptr : &found->second;
@@ -76,7 +102,7 @@ std::vector<Match> Segment::find_all(const std::vector<std::string>& words) cons
         }
         postings_lists.push_back(postings_list);
     }
-    
+
     // Walk the SHORTEST list; every candidate must be found in all others.
     // word_order lists the word indexes from the shortest list to the longest.
     std::vector<std::size_t> word_order(words.size());
