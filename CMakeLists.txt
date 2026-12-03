@@ -60,7 +60,10 @@ add_library(lsi STATIC
         src/segment.cpp
         src/scoring.cpp
         src/snapshot.cpp
-        src/cow_index.cpp)
+        src/cow_index.cpp
+        src/change_history.cpp
+        src/checker.cpp
+        src/recording_index.cpp)
 target_include_directories(lsi PUBLIC ${PROJECT_SOURCE_DIR}/include)
 target_link_libraries(lsi PUBLIC Threads::Threads lsi_compile_options)
 
