@@ -42,6 +42,7 @@ Segment Segment::build(const std::vector<Document>& documents) {
                       return left.document_id < right.document_id;
                   });
     }
+    segment.build_words_of_documents();
     return segment;
 }
 
@@ -69,7 +70,36 @@ Segment Segment::merge(const std::vector<SegmentPart>& parts) {
                       return left.document_id < right.document_id;
                   });
     }
+    merged.build_words_of_documents();
     return merged;
+}
+
+// Goes through every postings list once and adds the word to each document
+// of the list, at the document's position in document_ids_.
+void Segment::build_words_of_documents() {
+    words_of_documents_.assign(document_ids_.size(), {});
+    for (const auto& [word, postings_list] : postings_by_word_) {
+        for (const Posting& posting : postings_list) {
+            const auto position = std::lower_bound(document_ids_.begin(), document_ids_.end(),
+                                                   posting.document_id);
+            words_of_documents_[static_cast<std::size_t>(position - document_ids_.begin())]
+                .push_back(&word);
+        }
+    }
+}
+
+const std::vector<const std::string*>& Segment::words_of(DocumentId document_id) const {
+    static const std::vector<const std::string*> no_words;
+    const auto position = std::lower_bound(document_ids_.begin(), document_ids_.end(), document_id);
+    if (position == document_ids_.end() || *position != document_id) {
+        return no_words;
+    }
+    return words_of_documents_[static_cast<std::size_t>(position - document_ids_.begin())];
+}
+
+const std::string* Segment::stored_word(const std::string& word) const {
+    const auto found = postings_by_word_.find(word);
+    return found == postings_by_word_.end() ? nullptr : &found->first;
 }
 
 const std::vector<Posting>* Segment::postings(const std::string& word) const {

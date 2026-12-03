@@ -25,6 +25,7 @@ endif()
 # Options
 # ---------------------------------------------------------------------------
 option(LSI_BUILD_TESTS "Build the unit and concurrency tests" ON)
+option(LSI_BUILD_BENCHMARKS "Build the benchmark program" ON)
 set(LSI_SANITIZER "" CACHE STRING "Sanitizer to enable: thread, address, or empty")
 set_property(CACHE LSI_SANITIZER PROPERTY STRINGS "" thread address)
 
@@ -76,4 +77,8 @@ target_link_libraries(lsi PUBLIC Threads::Threads lsi_compile_options)
 if(LSI_BUILD_TESTS)
     enable_testing()
     add_subdirectory(tests)
+endif()
+
+if(LSI_BUILD_BENCHMARKS)
+    add_subdirectory(bench)
 endif()

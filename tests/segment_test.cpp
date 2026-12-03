@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -140,4 +141,16 @@ TEST(SegmentFindAll, LongListsAgreeWithBruteForce) {
     for (const Match& match : matches) {
         EXPECT_EQ(match.term_frequencies, (std::vector<std::uint32_t>{1, 2, 1}));
     }
+}
+
+TEST(Segment, KnowsTheWordsOfEachDocument) {
+    const Segment segment = build_example_segment();
+    std::vector<std::string> words;
+    for (const std::string* word : segment.words_of(3)) words.push_back(*word);
+    std::sort(words.begin(), words.end());
+    EXPECT_EQ(words, (std::vector<std::string>{"and", "concurrent", "map", "queue"}));
+    EXPECT_TRUE(segment.words_of(99).empty());
+    // Same address for the same word: usable as a key.
+    EXPECT_EQ(segment.stored_word("queue"), segment.stored_word(std::string("queue")));
+    EXPECT_EQ(segment.stored_word("missing"), nullptr);
 }

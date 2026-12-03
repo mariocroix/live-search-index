@@ -236,6 +236,13 @@ void expect_each_live_id_in_exactly_one_segment(
     for (const lsi::SegmentView& view : snapshot.segments()) {
         EXPECT_GT(view.live_document_count(), 0u) << "a fully deleted segment was kept";
         live_total += view.live_document_count();
+
+        // The deleted-word counts must match the deleted set exactly.
+        lsi::DeletedWordCounts expected_counts;
+        for (const DocumentId id : *view.deleted) {
+            for (const std::string* word : view.segment->words_of(id)) ++expected_counts[word];
+        }
+        EXPECT_EQ(*view.deleted_word_counts, expected_counts);
     }
     EXPECT_EQ(live_total, live_texts.size());
     EXPECT_EQ(snapshot.live_document_count(), live_texts.size());

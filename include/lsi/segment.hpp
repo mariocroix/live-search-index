@@ -80,15 +80,31 @@ public:
     // sorted by document id. An empty `words` matches nothing.
     std::vector<Match> find_all(const std::vector<std::string>& words) const;
 
+    // The words of one document of this segment, as pointers to the words
+    // stored in this segment (empty if the id is not here). Lets the
+    // snapshot know which df to lower when a document is deleted.
+    const std::vector<const std::string*>& words_of(DocumentId document_id) const;
+
+    // The address of `word` as stored in this segment, or nullptr. Two
+    // lookups of the same word give the same address, so it can be used
+    // as a cheap key.
+    const std::string* stored_word(const std::string& word) const;
+
     std::size_t document_count() const { return document_ids_.size(); }
     const std::vector<DocumentId>& document_ids() const { return document_ids_; }  // sorted
     bool contains(DocumentId document_id) const;
 
 private:
     Segment() = default;
+    void build_words_of_documents();
 
     std::unordered_map<std::string, std::vector<Posting>> postings_by_word_;
     std::vector<DocumentId> document_ids_;
+    // words_of_documents_[i]: the words of document_ids_[i]. The pointers
+    // point at the keys of postings_by_word_; an unordered_map never moves
+    // its elements (not on rehash, not when the map itself is moved), so
+    // they stay valid as long as the segment exists.
+    std::vector<std::vector<const std::string*>> words_of_documents_;
 };
 
 }  // namespace lsi

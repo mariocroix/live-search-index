@@ -20,10 +20,13 @@
 #include "lsi/segment.hpp"
 #include "lsi/types.hpp"
 
+#include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -31,12 +34,19 @@ namespace lsi {
 
 using DeletedSet = std::unordered_set<DocumentId>;
 
+// For one segment: word (as stored in the segment) -> how many of the
+// deleted documents contain it. Kept up to date with the deleted set, so
+// the live df of a word is just "postings size - this count".
+using DeletedWordCounts = std::unordered_map<const std::string*, std::uint32_t>;
+
 // One segment as seen by one snapshot: the segment plus the ids that are
 // deleted in it at this snapshot's version.
-// Invariant: `deleted` is never null and only holds ids of `segment`.
+// Invariant: `deleted` and `deleted_word_counts` are never null, `deleted`
+// only holds ids of `segment`, and the counts match `deleted`.
 struct SegmentView {
     std::shared_ptr<const Segment> segment;
     std::shared_ptr<const DeletedSet> deleted;
+    std::shared_ptr<const DeletedWordCounts> deleted_word_counts;
 
     bool is_live(DocumentId document_id) const;
     std::size_t live_document_count() const;
@@ -74,6 +84,15 @@ public:
     // with N and df counted over the live documents of THIS snapshot.
     SearchResult search(std::string_view query, std::size_t k) const;
 
+    ~Snapshot();
+    Snapshot(const Snapshot&) = delete;
+    Snapshot& operator=(const Snapshot&) = delete;
+
+    // How many Snapshot objects exist right now in the whole program (the
+    // published one, plus old ones still used by a search or the merger).
+    // Used by the benchmark to check that old versions are really freed.
+    static std::size_t alive_count() { return alive_count_.load(); }
+
     Version version() const { return version_; }
     std::size_t live_document_count() const { return live_document_count_; }
     const std::vector<SegmentView>& segments() const { return segments_; }  // oldest first
@@ -84,6 +103,8 @@ private:
     std::vector<SegmentView> segments_;
     Version version_ = 0;
     std::size_t live_document_count_ = 0;
+
+    inline static std::atomic<std::size_t> alive_count_{0};
 };
 
 // Which segments the merger should merge now (empty: nothing to do).

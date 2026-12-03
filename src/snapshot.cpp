@@ -19,20 +19,44 @@ std::size_t SegmentView::live_document_count() const {
     return segment->document_count() - deleted->size();
 }
 
+// All documents with the word, minus the deleted ones with the word (kept
+// up to date in deleted_word_counts). Constant time: no walk over the list.
 std::size_t SegmentView::live_document_frequency(const std::string& word) const {
     const std::vector<Posting>* postings_list = segment->postings(word);
     if (postings_list == nullptr) {
         return 0;
     }
     if (deleted->empty()) {
-        return postings_list->size();  // fast path: nothing to subtract
+        return postings_list->size();
     }
-    std::size_t live_count = 0;
-    for (const Posting& posting : *postings_list) {
-        live_count += deleted->count(posting.document_id) == 0 ? 1 : 0;
-    }
-    return live_count;
+    const auto found = deleted_word_counts->find(segment->stored_word(word));
+    const std::size_t deleted_with_word = found == deleted_word_counts->end() ? 0 : found->second;
+    return postings_list->size() - deleted_with_word;
 }
+
+namespace {
+
+// Shared empty tables for segments with no deletions (saves an allocation each).
+const std::shared_ptr<const DeletedSet>& no_deletions() {
+    static const auto empty = std::make_shared<const DeletedSet>();
+    return empty;
+}
+const std::shared_ptr<const DeletedWordCounts>& no_deleted_words() {
+    static const auto empty = std::make_shared<const DeletedWordCounts>();
+    return empty;
+}
+
+// Adds 1 for each word of each newly deleted document.
+void count_deleted_words(const Segment& segment, const std::vector<DocumentId>& newly_deleted,
+                         DeletedWordCounts& counts) {
+    for (const DocumentId id : newly_deleted) {
+        for (const std::string* word : segment.words_of(id)) {
+            ++counts[word];
+        }
+    }
+}
+
+}  // namespace
 
 // ---------------------------------------------------------------- Snapshot
 
@@ -41,7 +65,10 @@ Snapshot::Snapshot(std::vector<SegmentView> segments, Version version)
     for (const SegmentView& view : segments_) {
         live_document_count_ += view.live_document_count();
     }
+    alive_count_.fetch_add(1);
 }
+
+Snapshot::~Snapshot() { alive_count_.fetch_sub(1); }
 
 std::shared_ptr<const Snapshot> Snapshot::empty() {
     // make_shared cannot call a private constructor; `new` inside a member
@@ -98,6 +125,10 @@ std::shared_ptr<const Snapshot> Snapshot::with_changes(const std::vector<Change>
             auto deleted_copy = std::make_shared<DeletedSet>(*view.deleted);
             deleted_copy->insert(newly_deleted[index].begin(), newly_deleted[index].end());
             view.deleted = std::move(deleted_copy);
+
+            auto counts_copy = std::make_shared<DeletedWordCounts>(*view.deleted_word_counts);
+            count_deleted_words(*view.segment, newly_deleted[index], *counts_copy);
+            view.deleted_word_counts = std::move(counts_copy);
         }
         if (view.live_document_count() > 0) {  // drop fully deleted segments
             new_segments.push_back(std::move(view));
@@ -112,9 +143,8 @@ std::shared_ptr<const Snapshot> Snapshot::with_changes(const std::vector<Change>
         }
     }
     if (!new_documents.empty()) {
-        static const auto no_deletions = std::make_shared<const DeletedSet>();
-        new_segments.push_back(SegmentView{
-            std::make_shared<const Segment>(Segment::build(new_documents)), no_deletions});
+        new_segments.push_back(SegmentView{std::make_shared<const Segment>(Segment::build(new_documents)),
+                                           no_deletions(), no_deleted_words()});
     }
 
     return std::shared_ptr<const Snapshot>(
@@ -153,9 +183,15 @@ std::shared_ptr<const Snapshot> Snapshot::with_merged_segment(
         }
     }
 
+    auto merged_word_counts = std::make_shared<DeletedWordCounts>();
+    count_deleted_words(*merged,
+                        std::vector<DocumentId>(merged_deleted->begin(), merged_deleted->end()),
+                        *merged_word_counts);
+
     std::vector<SegmentView> new_segments;
     bool merged_placed = false;
-    const SegmentView merged_view{std::move(merged), std::move(merged_deleted)};
+    const SegmentView merged_view{std::move(merged), std::move(merged_deleted),
+                                  std::move(merged_word_counts)};
     for (const SegmentView& view : segments_) {
         const bool is_input = std::find(inputs.begin(), inputs.end(), view.segment) != inputs.end();
         if (!is_input) {
