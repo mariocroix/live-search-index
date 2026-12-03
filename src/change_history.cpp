@@ -1,7 +1,5 @@
 #include "lsi/change_history.hpp"
 
-#include "lsi/tokenizer.hpp"
-
 #include <algorithm>
 #include <stdexcept>
 
@@ -19,11 +17,7 @@ void ChangeHistory::record(const Change& change) {
     // Count the words before taking the lock (it's the slow part).
     std::shared_ptr<const WordCounts> word_counts;
     if (change.kind != ChangeKind::remove) {
-        auto counts = std::make_shared<WordCounts>();
-        for (std::string& word : tokenize(change.text)) {
-            ++(*counts)[std::move(word)];
-        }
-        word_counts = std::move(counts);
+        word_counts = std::make_shared<const WordCounts>(count_words(change.text));
     }
 
     bool completion_moved = false;

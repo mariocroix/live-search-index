@@ -15,13 +15,21 @@
 //   tokenize("Lock-free Queue, C++17! alpha-5")
 //     -> {"lock-free", "queue", "c", "17", "alpha-5"}
 
+#include <cstdint>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace lsi {
 
 std::vector<std::string> tokenize(std::string_view text);
+
+// word -> how many times it appears in one text
+using WordCounts = std::unordered_map<std::string, std::uint32_t>;
+
+// Tokenizes the text and counts each word.
+WordCounts count_words(std::string_view text);
 
 // The words of a search query, in the order they first appear, without
 // duplicates. Words are separated by whitespace; a piece that is exactly

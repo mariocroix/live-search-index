@@ -62,6 +62,14 @@ std::vector<std::string> tokenize(std::string_view text) {
     return words;
 }
 
+WordCounts count_words(std::string_view text) {
+    WordCounts counts;
+    for (std::string& word : tokenize(text)) {
+        ++counts[std::move(word)];
+    }
+    return counts;
+}
+
 std::vector<std::string> parse_query(std::string_view query) {
     std::vector<std::string> query_words;
 

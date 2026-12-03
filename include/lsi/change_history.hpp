@@ -3,6 +3,7 @@
 // documents that were alive at any past version V.
 
 #include "lsi/change.hpp"
+#include "lsi/tokenizer.hpp"
 #include "lsi/types.hpp"
 
 #include <chrono>
@@ -16,9 +17,6 @@
 #include <vector>
 
 namespace lsi {
-
-// word -> how many times it appears in one text
-using WordCounts = std::unordered_map<std::string, std::uint32_t>;
 
 // A document alive at some version, with the word counts of its text.
 struct LiveDocument {
