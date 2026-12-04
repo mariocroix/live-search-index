@@ -109,7 +109,9 @@ void CheckerThread::submit(SearchSample sample) {
 // Closing the queue makes check_loop() end once the queue is empty.
 CheckReport CheckerThread::finish() {
     samples_.close();
-    thread_.join();
+    if (thread_.joinable()) {
+        thread_.join();
+    }
     CheckReport report = report_;
     report.skipped = skipped_.load();
     return report;
@@ -129,6 +131,12 @@ void CheckerThread::check_loop() {
         const std::vector<SearchHit> expected =
             brute_force_search_at(history_, version, sample->query, sample->k);
         ++report_.checked;
+        if (!expected.empty()) {
+            ++report_.non_empty;
+        }
+        if (versions_checked_.insert(version).second) {
+            ++report_.distinct_versions;
+        }
         if (std::optional<std::string> difference =
                 describe_difference(expected, sample->result.hits)) {
             ++report_.wrong;

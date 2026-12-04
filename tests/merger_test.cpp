@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstdio>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -230,8 +231,9 @@ TEST(Merger, SearchesStayExactlyRightWhileMerging) {
     workload.id_count = 2000;
     workload.pause_between_changes = 50us;
     const lsi::CheckReport report = lsi_test::run_checked_workload(index, workload);
-    std::printf("[ info ] checked %llu, wrong %llu, merges %llu\n",
+    std::printf("[ info ] checked %llu (%llu versions), wrong %llu, merges %llu\n",
                 static_cast<unsigned long long>(report.checked),
+                static_cast<unsigned long long>(report.distinct_versions),
                 static_cast<unsigned long long>(report.wrong),
                 static_cast<unsigned long long>(index.merges_completed()));
     for (const auto& error : report.first_errors) std::printf("[ error ] %s\n", error.c_str());
@@ -258,12 +260,56 @@ TEST(Merger, MarkerIsNeverTornWhileMerging) {
     const lsi_test::MarkerReport report = lsi_test::run_marker_workload(index, 3000, 4);
     marker_done = true;
     filler.join();
-    std::printf("[ info ] %llu searches, %llu found the real pair, %llu torn, merges %llu\n",
+    std::printf("[ info ] %llu searches, %llu found the real pair, %llu torn, %llu duplicated, merges %llu\n",
                 static_cast<unsigned long long>(report.searches),
                 static_cast<unsigned long long>(report.matched),
                 static_cast<unsigned long long>(report.torn),
+                static_cast<unsigned long long>(report.duplicated),
                 static_cast<unsigned long long>(index.merges_completed()));
     EXPECT_EQ(report.torn, 0u);
+    EXPECT_EQ(report.duplicated, 0u);
     EXPECT_GT(report.matched, 0u);
     EXPECT_GT(index.merges_completed(), 0u) << "no merge happened during the marker test";
+}
+
+// A merge that throws (here: the test hook) publishes nothing, is counted,
+// and the merger keeps working: the next merges succeed and no document is
+// lost or duplicated.
+TEST(Merger, FailedMergeIsCountedAndTheMergerKeepsWorking) {
+    std::atomic<bool> fail_next{true};
+    CowIndexOptions options;
+    options.refresh_interval = std::chrono::hours(1);
+    options.max_segments = 2;
+    options.before_merge_install = [&] {
+        if (fail_next.exchange(false)) throw std::runtime_error("simulated failure");
+    };
+    CowIndex index(options);
+
+    for (DocumentId id = 1; id <= 6; ++id) {
+        index.wait_until_visible(index.add_document(id, "queue number" + std::to_string(id)));
+    }
+    ASSERT_TRUE(wait_until([&] { return index.merge_failures() == 1; }, 5000ms));
+    // A failed merge is retried at the next publish.
+    index.wait_until_visible(index.add_document(7, "queue number7"));
+    ASSERT_TRUE(wait_until([&] { return index.merges_completed() > 0; }, 5000ms));
+    ASSERT_TRUE(wait_until([&] { return index.current_snapshot()->segments().size() <= 2; }, 5000ms));
+    EXPECT_EQ(index.search("queue", 100).hits.size(), 7u);
+}
+
+// ----------------------------------------------- merge input checks, skipping
+
+TEST(SegmentMerge, RejectsALiveIdInTwoParts) {
+    const auto first = Segment::build({lsi::Document{1, "queue"}});
+    const auto second = Segment::build({lsi::Document{1, "stack"}});
+    const lsi::DeletedSet none;
+    EXPECT_THROW(Segment::merge({{&first, &none}, {&second, &none}}), std::invalid_argument);
+}
+
+TEST(SegmentFindAll, SkipsTheGivenIds) {
+    const auto segment = Segment::build(
+        {lsi::Document{1, "queue"}, lsi::Document{2, "queue"}, lsi::Document{3, "queue"}});
+    const lsi::DeletedSet deleted = {2};
+    std::vector<DocumentId> found;
+    for (const auto& match : segment.find_all({"queue"}, &deleted)) found.push_back(match.document_id);
+    EXPECT_EQ(found, (std::vector<DocumentId>{1, 3}));
 }

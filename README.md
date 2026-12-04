@@ -31,11 +31,18 @@ Other presets: `release` (benchmarks), `tsan` (ThreadSanitizer: data races),
 ## Benchmarks
 
 ```sh
-bench/run_all.sh          # ~15 minutes; plug the laptop in, close other apps
+bench/run_all.sh          # ~20 minutes; plug the laptop in, close other apps
 ```
 
 Results are saved in `docs/results/`. A single suite can be run with
 `build/release/bench/lsi_bench --suite <machine|scaling|indexers|merge|memory|correctness>`.
+
+To hand the project in, package only what is committed (no build folders,
+no IDE files):
+
+```sh
+git archive -o live-search-index.zip HEAD
+```
 
 ## Layout
 
@@ -55,8 +62,8 @@ Results are saved in `docs/results/`. A single suite can be run with
 | `Segment` | immutable inverted index of a group of documents |
 | `Snapshot` | the index at one version: segments + deleted ids |
 | `CowIndex` | copy-on-write index: writers, refresh thread, merger thread |
-| `RwLockIndex` | one mutable index behind a readers–writer lock |
+| `RwLockIndex` | one mutable index behind a readers–writer lock (optional turnstile against writer starvation) |
 | `NaiveIndex` | updated in place step by step (wrong on purpose) |
 | `ChangeHistory`, `CheckerThread` | rebuild any past version and check results by brute force |
 | `RecordingIndex` | decorator that records every change for the checker |
-| `BoundedBlockingQueue` | from the Day 4 TP; used by the checker and the merger |
+| `BoundedBlockingQueue` | bounded blocking queue; used by the checker and as the merger's wake-up signal |

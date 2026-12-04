@@ -1,7 +1,7 @@
 #pragma once
-// Bounded blocking queue from my Day 4 TP, reused here (renamed to the
-// project's style, logic unchanged). Used between the searchers and the
-// checker thread, and later between the refresh thread and the merger.
+// A bounded blocking queue (mutex + two condition variables). Used between
+// the searchers and the checker thread, and as a "something to merge"
+// signal from the refresh thread to the merger.
 
 #include <condition_variable>
 #include <cstddef>

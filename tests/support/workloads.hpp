@@ -28,7 +28,12 @@ struct CheckedWorkload {
     int searcher_count = 4;
     int changes_per_writer = 3000;
     lsi::DocumentId id_count = 200;  // all writers share these ids
-    std::chrono::microseconds pause_between_changes{0};  // > 0 makes the run last longer
+    // The pause makes the run last long enough for MANY versions to be
+    // published while searchers run. Without it, the writers finish in a
+    // few milliseconds and the checker sees only 1-10 versions, most of
+    // them empty -- too little to catch a real bug (we tried: an injected
+    // bug went unnoticed in 1 run out of 3). Check CheckReport::distinct_versions.
+    std::chrono::microseconds pause_between_changes{50};
 };
 
 // Runs the writers and searchers together until the writers are done,
@@ -80,15 +85,22 @@ inline lsi::CheckReport run_checked_workload(lsi::SearchIndex& index, const Chec
 
 // ---------------------------------------------------------------------------
 // Marker workload: one writer keeps updating document 1 to
-// "alpha-N beta-N" with N = 1, 2, 3, ... while searchers ask for
+// "marker alpha-N beta-N" with N = 1, 2, 3, ... while searchers ask for
 // "alpha-N AND beta-(N-1)". Those two words are never in the document
 // together at any version, so every such search must return nothing.
 // A result there is a torn read: half of an update was visible.
+//
+// That check alone cannot see an OLD version of the document staying
+// alive next to the new one (a missed deletion): AND is checked inside one
+// segment, and the two versions are in different segments. So searchers
+// also ask for "marker": document 1 is the only document, so more than one
+// hit means it is there twice.
 // ---------------------------------------------------------------------------
 
 struct MarkerReport {
-    std::uint64_t torn = 0;     // searches that found alpha-N together with beta-(N-1)
-    std::uint64_t matched = 0;  // searches that found the real pair alpha-N AND beta-N
+    std::uint64_t torn = 0;        // searches that found alpha-N together with beta-(N-1)
+    std::uint64_t duplicated = 0;  // "marker" searches that found more than one document
+    std::uint64_t matched = 0;     // searches that found the real pair alpha-N AND beta-N
     std::uint64_t searches = 0;
 };
 
@@ -96,13 +108,14 @@ inline MarkerReport run_marker_workload(lsi::SearchIndex& index, int updates, in
     std::atomic<int> latest_marker{0};
     std::atomic<bool> writer_done{false};
     std::atomic<std::uint64_t> torn{0};
+    std::atomic<std::uint64_t> duplicated{0};
     std::atomic<std::uint64_t> matched{0};
     std::atomic<std::uint64_t> searches{0};
 
     run_together_within(120, 1 + searcher_count, [&](int thread_index) {
         if (thread_index == 0) {
             for (int marker = 1; marker <= updates; ++marker) {
-                index.update_document(1, "alpha-" + std::to_string(marker) + " beta-" +
+                index.update_document(1, "marker alpha-" + std::to_string(marker) + " beta-" +
                                              std::to_string(marker));
                 latest_marker.store(marker);
                 // A short pause so that searches overlap with many published versions.
@@ -128,10 +141,13 @@ inline MarkerReport run_marker_workload(lsi::SearchIndex& index, int updates, in
             if (!index.search("alpha-" + number + " AND beta-" + number, 1).hits.empty()) {
                 matched.fetch_add(1);
             }
-            searches.fetch_add(2);
+            if (index.search("marker", 10).hits.size() > 1) {
+                duplicated.fetch_add(1);
+            }
+            searches.fetch_add(3);
         }
     });
-    return MarkerReport{torn.load(), matched.load(), searches.load()};
+    return MarkerReport{torn.load(), duplicated.load(), matched.load(), searches.load()};
 }
 
 }  // namespace lsi_test

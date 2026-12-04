@@ -20,6 +20,6 @@ foreach(test_name
         implementations_test
         merger_test)
     add_executable(${test_name} ${test_name}.cpp)
-    target_link_libraries(${test_name} PRIVATE lsi GTest::gtest_main)
+    target_link_libraries(${test_name} PRIVATE lsi lsi_test_support GTest::gtest_main)
     gtest_discover_tests(${test_name} PROPERTIES TIMEOUT 60)
 endforeach()

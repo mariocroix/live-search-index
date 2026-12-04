@@ -1,6 +1,6 @@
 #pragma once
-// One change to the index, as it will be recorded by the writers (Part 3)
-// and replayed by the checker (Part 4).
+// One change to the index: numbered by the writers, turned into snapshots
+// by the refresh thread, and replayed by the checker.
 
 #include "lsi/types.hpp"
 

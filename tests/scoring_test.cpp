@@ -2,6 +2,7 @@
 #include "lsi/segment.hpp"
 #include "lsi/tokenizer.hpp"
 #include "support/brute_force_search.hpp"
+#include "support/single_segment_search.hpp"
 
 #include <gtest/gtest.h>
 
@@ -17,7 +18,7 @@ using lsi::DocumentId;
 using lsi::SearchHit;
 using lsi::Segment;
 using lsi::inverse_document_frequency;
-using lsi::search_single_segment;
+using lsi_test::search_single_segment;
 using lsi_test::brute_force_search;
 using lsi_test::ids_of;
 

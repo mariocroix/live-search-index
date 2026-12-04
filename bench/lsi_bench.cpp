@@ -2,7 +2,7 @@
 //
 // Usage:  lsi_bench --suite <name> [options]
 //   suites: machine, scaling, indexers, merge, memory, correctness, all
-//   --impl cow|rwlock|naive   (memory suite: which version to measure)
+//   --impl cow|rwlock|rwlock-noturnstile|naive   (memory suite: which version)
 //   --repeat N       how many times each configuration runs (median reported), default 5
 //   --seconds S      measured seconds per run, default 5
 //   --documents N    articles loaded before each run, default 50000
@@ -12,6 +12,18 @@
 // Every run: build a fresh index, load the articles, start the threads,
 // wait 1 s (warm-up), measure for --seconds, stop. Numbers printed are the
 // median over the repeats.
+//
+// Fairness rules used below:
+//   - configurations that are compared are run in ALTERNATING order
+//     (cow, rwlock, cow, rwlock, ...), so heat building up in a fanless
+//     laptop does not always hurt the same version;
+//   - the readers-writer version is measured with and without its
+//     turnstile (on macOS the turnstile is not needed and costs a lock per search);
+//   - the two versions use different data structures (sorted vectors vs.
+//     hash maps), so only RELATIVE numbers (% of the same version without
+//     indexers) compare the locking strategies;
+//   - latency percentiles are also given per query kind: one-word queries
+//     ("concurrent", 10% of the articles) cost far more than two-word ones.
 
 #include "lsi/checker.hpp"
 #include "lsi/cow_index.hpp"
@@ -28,6 +40,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <random>
 #include <string>
@@ -36,9 +49,11 @@
 
 #if defined(__APPLE__)
 #include <mach/mach.h>
+#include <malloc/malloc.h>
 #include <sys/sysctl.h>
 #include <sys/types.h>
 #else
+#include <malloc.h>
 #include <unistd.h>
 #include <fstream>
 #endif
@@ -60,6 +75,7 @@ struct Options {
     double write_rate = 1000.0;
 };
 
+// Reads "--name value" pairs; an unknown name stops the program.
 Options parse_options(int argument_count, char** arguments) {
     Options options;
     for (int index = 1; index + 1 < argument_count; index += 2) {
@@ -125,7 +141,24 @@ void print_machine() {
 #endif
 }
 
-// Memory the process uses right now (resident set), in bytes.
+// ---------------------------------------------------------------- memory
+
+// Bytes the program has allocated and not freed yet (heap in use). Unlike
+// the resident memory (RSS), it does not count memory that was freed but
+// that malloc keeps for later, so it measures the index itself.
+double heap_bytes_in_use() {
+#if defined(__APPLE__)
+    malloc_statistics_t statistics{};
+    malloc_zone_statistics(nullptr, &statistics);  // nullptr: all zones together
+    return static_cast<double>(statistics.size_in_use);
+#else
+    return static_cast<double>(mallinfo2().uordblks);
+#endif
+}
+
+// Memory the process uses right now (resident set), in bytes. Shown next
+// to the heap number only for comparison: it includes freed memory that
+// was not given back to the system.
 double resident_memory_bytes() {
 #if defined(__APPLE__)
     mach_task_basic_info_data_t info{};
@@ -177,8 +210,8 @@ public:
         return text;
     }
 
-    // The queries searchers run: the brief's example and random pairs of
-    // fairly common words.
+    // The queries searchers run: the brief's example, two one-word queries,
+    // and random pairs of fairly common words.
     std::vector<std::string> queries() const {
         std::vector<std::string> list = {"concurrent AND queue", "concurrent", "queue"};
         std::mt19937 random_generator(7);
@@ -203,6 +236,8 @@ const Corpus& corpus() {
     return instance;
 }
 
+bool is_one_word(const std::string& query) { return query.find(' ') == std::string::npos; }
+
 // ---------------------------------------------------------------- helpers
 
 double median(std::vector<double> values) {
@@ -220,9 +255,24 @@ double percentile(std::vector<double>& samples, double fraction) {
     return samples[position];
 }
 
-std::unique_ptr<lsi::SearchIndex> make_index(const std::string& implementation) {
-    if (implementation == "cow") return std::make_unique<lsi::CowIndex>();
-    if (implementation == "rwlock") return std::make_unique<lsi::RwLockIndex>();
+// Puts several per-thread lists into one.
+std::vector<double> concatenate(const std::vector<std::vector<double>>& lists) {
+    std::vector<double> all;
+    for (const auto& list : lists) all.insert(all.end(), list.begin(), list.end());
+    return all;
+}
+
+// The copy-on-write index for the benchmark. `refresh_interval` is the
+// default (100 ms) except in the correctness suite.
+std::unique_ptr<lsi::SearchIndex> make_index(const std::string& implementation,
+                                             std::chrono::milliseconds refresh_interval = 100ms) {
+    if (implementation == "cow") {
+        lsi::CowIndexOptions options;
+        options.refresh_interval = refresh_interval;
+        return std::make_unique<lsi::CowIndex>(options);
+    }
+    if (implementation == "rwlock") return std::make_unique<lsi::RwLockIndex>(true);
+    if (implementation == "rwlock-noturnstile") return std::make_unique<lsi::RwLockIndex>(false);
     if (implementation == "naive") return std::make_unique<lsi::NaiveIndex>();
     std::fprintf(stderr, "unknown implementation %s\n", implementation.c_str());
     std::exit(2);
@@ -231,6 +281,7 @@ std::unique_ptr<lsi::SearchIndex> make_index(const std::string& implementation) 
 const char* display_name(const std::string& implementation) {
     if (implementation == "cow") return "copy-on-write";
     if (implementation == "rwlock") return "readers-writer lock";
+    if (implementation == "rwlock-noturnstile") return "readers-writer lock, no turnstile";
     return "naive";
 }
 
@@ -242,6 +293,18 @@ void load_documents(lsi::SearchIndex& index, std::size_t documents) {
         last = index.add_document(id, corpus().article(random_generator));
     }
     if (last != 0) index.wait_until_visible(last);
+}
+
+// For the copy-on-write index: waits until the merger has had nothing to do
+// for 300 ms, so a measurement does not catch a merge half-way.
+void wait_for_merges_to_settle(lsi::SearchIndex& index) {
+    auto* cow_index = dynamic_cast<lsi::CowIndex*>(&index);
+    if (cow_index == nullptr) return;
+    auto quiet_since = Clock::now();
+    while (Clock::now() - quiet_since < 300ms) {
+        if (cow_index->merge_in_progress()) quiet_since = Clock::now();
+        std::this_thread::sleep_for(5ms);
+    }
 }
 
 void cool_down(const Options& options) {
@@ -261,6 +324,8 @@ struct RunResult {
     double queries_per_second = 0;
     double p50_microseconds = 0;
     double p99_microseconds = 0;
+    double p99_one_word_microseconds = 0;
+    double p99_two_words_microseconds = 0;
     double p99_during_merge_microseconds = 0;
     double searches_during_merge = 0;
     double writes_per_second = 0;
@@ -271,119 +336,156 @@ struct RunResult {
     double max_snapshots_alive = 0;
 };
 
-// One measured run of a configuration on a fresh index.
-RunResult run_once(const Options& options, const RunConfig& config) {
-    std::unique_ptr<lsi::SearchIndex> index = make_index(config.implementation);
-    auto* cow_index = dynamic_cast<lsi::CowIndex*>(index.get());
-    load_documents(*index, options.documents);
-    const std::vector<std::string> queries = corpus().queries();
-
+// What the threads of one run share.
+struct RunState {
+    lsi::SearchIndex* index = nullptr;
+    lsi::CowIndex* cow_index = nullptr;  // null for the other versions
+    std::vector<std::string> queries;
     std::atomic<bool> measuring{false};
     std::atomic<bool> stop{false};
     std::atomic<std::uint64_t> writes{0};
-    std::atomic<std::size_t> max_snapshots{0};
-    std::vector<std::vector<double>> latencies(static_cast<std::size_t>(config.searchers));
-    std::vector<std::vector<double>> merge_latencies(static_cast<std::size_t>(config.searchers));
-    std::vector<double> visibility_ms;
-    const std::uint64_t merges_before = cow_index != nullptr ? cow_index->merges_completed() : 0;
+    // One list per searcher (no sharing, no lock while measuring).
+    std::vector<std::vector<double>> one_word_latencies;
+    std::vector<std::vector<double>> two_word_latencies;
+    std::vector<std::vector<double>> merge_latencies;
+    std::vector<double> visibility_ms;  // only the probe thread writes it
+};
+
+// A searcher: random queries from the list, each one timed; a search that
+// started while the merger was running is also put in merge_latencies.
+void searcher_loop(RunState& state, int searcher) {
+    std::mt19937 random_generator(static_cast<std::uint32_t>(100 + searcher));
+    std::uniform_int_distribution<std::size_t> pick(0, state.queries.size() - 1);
+    auto& one_word = state.one_word_latencies[static_cast<std::size_t>(searcher)];
+    auto& two_words = state.two_word_latencies[static_cast<std::size_t>(searcher)];
+    auto& during_merge = state.merge_latencies[static_cast<std::size_t>(searcher)];
+    one_word.reserve(1 << 18);
+    two_words.reserve(1 << 20);
+    while (!state.stop.load(std::memory_order_relaxed)) {
+        const std::string& query = state.queries[pick(random_generator)];
+        const bool merging_at_start = state.cow_index != nullptr && state.cow_index->merge_in_progress();
+        const auto start = Clock::now();
+        const lsi::SearchResult result = state.index->search(query, 10);
+        const double microseconds = std::chrono::duration<double, std::micro>(Clock::now() - start).count();
+        if (result.hits.size() > 10) std::abort();  // keeps the call from being optimized away
+        if (state.measuring.load(std::memory_order_relaxed)) {
+            (is_one_word(query) ? one_word : two_words).push_back(microseconds);
+            if (merging_at_start) during_merge.push_back(microseconds);
+        }
+    }
+}
+
+// An indexer: a fixed rate of changes (70% update, 20% add, 10% delete).
+void indexer_loop(RunState& state, const Options& options, int indexer) {
+    std::mt19937 random_generator(static_cast<std::uint32_t>(500 + indexer));
+    std::uniform_real_distribution<double> uniform(0.0, 1.0);
+    std::uniform_int_distribution<std::size_t> existing_id(1, options.documents);
+    lsi::DocumentId next_new_id = 10'000'000ull * static_cast<lsi::DocumentId>(indexer + 1);
+    const auto interval = std::chrono::duration<double>(1.0 / options.write_rate);
+    auto next_time = Clock::now();
+    while (!state.stop.load(std::memory_order_relaxed)) {
+        const double choice = uniform(random_generator);
+        if (choice < 0.7) {
+            state.index->update_document(existing_id(random_generator), corpus().article(random_generator));
+        } else if (choice < 0.9) {
+            state.index->add_document(next_new_id++, corpus().article(random_generator));
+        } else {
+            state.index->delete_document(existing_id(random_generator));
+        }
+        if (state.measuring.load(std::memory_order_relaxed)) state.writes.fetch_add(1);
+        next_time += std::chrono::duration_cast<Clock::duration>(interval);
+        std::this_thread::sleep_until(next_time);
+    }
+}
+
+// The visibility probe: adds a document with a unique word and searches
+// for it every 1 ms until it is found. The pause between probes is RANDOM
+// (0-150 ms): with a fixed pause, the probe falls into step with the
+// refresh thread and always measures the same point of its cycle -- it
+// would never see the worst case.
+void probe_loop(RunState& state) {
+    std::mt19937 random_generator(9);
+    std::uniform_int_distribution<int> pause_ms(0, 150);
+    for (int probe = 0; !state.stop.load(); ++probe) {
+        const std::string word = "probe" + std::to_string(probe);
+        const auto start = Clock::now();
+        state.index->add_document(90'000'000ull + static_cast<lsi::DocumentId>(probe), word);
+        while (!state.stop.load() && state.index->search(word, 1).hits.empty()) {
+            std::this_thread::sleep_for(1ms);
+        }
+        if (state.measuring.load()) {
+            state.visibility_ms.push_back(std::chrono::duration<double, std::milli>(Clock::now() - start).count());
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(pause_ms(random_generator)));
+    }
+}
+
+// Turns what the threads collected into the numbers of one run.
+RunResult summarize(RunState& state, double elapsed_seconds, std::uint64_t merges_at_start) {
+    RunResult result;
+    std::vector<double> one_word = concatenate(state.one_word_latencies);
+    std::vector<double> two_words = concatenate(state.two_word_latencies);
+    std::vector<double> during_merge = concatenate(state.merge_latencies);
+    std::vector<double> all = one_word;
+    all.insert(all.end(), two_words.begin(), two_words.end());
+
+    result.queries_per_second = static_cast<double>(all.size()) / elapsed_seconds;
+    result.p50_microseconds = percentile(all, 0.50);
+    result.p99_microseconds = percentile(all, 0.99);
+    result.p99_one_word_microseconds = percentile(one_word, 0.99);
+    result.p99_two_words_microseconds = percentile(two_words, 0.99);
+    result.searches_during_merge = static_cast<double>(during_merge.size());
+    result.p99_during_merge_microseconds = percentile(during_merge, 0.99);
+    result.writes_per_second = static_cast<double>(state.writes.load()) / elapsed_seconds;
+    result.merges = state.cow_index != nullptr
+                        ? static_cast<double>(state.cow_index->merges_completed() - merges_at_start)
+                        : 0;
+    result.visibility_p50_ms = percentile(state.visibility_ms, 0.50);
+    result.visibility_p99_ms = percentile(state.visibility_ms, 0.99);
+    result.visibility_max_ms = state.visibility_ms.empty()
+                                   ? 0
+                                   : *std::max_element(state.visibility_ms.begin(), state.visibility_ms.end());
+    result.max_snapshots_alive = static_cast<double>(lsi::Snapshot::max_alive_count());
+    return result;
+}
+
+// One measured run of a configuration on a fresh index.
+RunResult run_once(const Options& options, const RunConfig& config) {
+    std::unique_ptr<lsi::SearchIndex> index = make_index(config.implementation);
+    load_documents(*index, options.documents);
+    wait_for_merges_to_settle(*index);
+
+    RunState state;
+    state.index = index.get();
+    state.cow_index = dynamic_cast<lsi::CowIndex*>(index.get());
+    state.queries = corpus().queries();
+    const auto searchers = static_cast<std::size_t>(config.searchers);
+    state.one_word_latencies.resize(searchers);
+    state.two_word_latencies.resize(searchers);
+    state.merge_latencies.resize(searchers);
 
     std::vector<std::thread> threads;
     for (int searcher = 0; searcher < config.searchers; ++searcher) {
-        threads.emplace_back([&, searcher] {
-            std::mt19937 random_generator(static_cast<std::uint32_t>(100 + searcher));
-            std::uniform_int_distribution<std::size_t> pick(0, queries.size() - 1);
-            auto& my_latencies = latencies[static_cast<std::size_t>(searcher)];
-            auto& my_merge_latencies = merge_latencies[static_cast<std::size_t>(searcher)];
-            my_latencies.reserve(1 << 20);
-            while (!stop.load(std::memory_order_relaxed)) {
-                const std::string& query = queries[pick(random_generator)];
-                const bool merging_at_start = cow_index != nullptr && cow_index->merge_in_progress();
-                const auto start = Clock::now();
-                const lsi::SearchResult result = index->search(query, 10);
-                const double microseconds =
-                    std::chrono::duration<double, std::micro>(Clock::now() - start).count();
-                if (result.hits.size() > 10) std::abort();  // keeps the call from being optimized away
-                if (measuring.load(std::memory_order_relaxed)) {
-                    my_latencies.push_back(microseconds);
-                    if (merging_at_start) my_merge_latencies.push_back(microseconds);
-                }
-            }
-        });
+        threads.emplace_back([&state, searcher] { searcher_loop(state, searcher); });
     }
     for (int indexer = 0; indexer < config.indexers; ++indexer) {
-        threads.emplace_back([&, indexer] {
-            std::mt19937 random_generator(static_cast<std::uint32_t>(500 + indexer));
-            std::uniform_real_distribution<double> uniform(0.0, 1.0);
-            std::uniform_int_distribution<std::size_t> existing_id(1, options.documents);
-            lsi::DocumentId next_new_id = 10'000'000ull * static_cast<lsi::DocumentId>(indexer + 1);
-            const auto interval = std::chrono::duration<double>(1.0 / options.write_rate);
-            auto next_time = Clock::now();
-            while (!stop.load(std::memory_order_relaxed)) {
-                const double choice = uniform(random_generator);
-                if (choice < 0.7) {
-                    index->update_document(existing_id(random_generator), corpus().article(random_generator));
-                } else if (choice < 0.9) {
-                    index->add_document(next_new_id++, corpus().article(random_generator));
-                } else {
-                    index->delete_document(existing_id(random_generator));
-                }
-                if (measuring.load(std::memory_order_relaxed)) writes.fetch_add(1);
-                next_time += std::chrono::duration_cast<Clock::duration>(interval);
-                std::this_thread::sleep_until(next_time);
-            }
-        });
+        threads.emplace_back([&state, &options, indexer] { indexer_loop(state, options, indexer); });
     }
     if (config.probe_visibility) {
-        threads.emplace_back([&] {
-            for (int probe = 0; !stop.load(); ++probe) {
-                const std::string word = "probe" + std::to_string(probe);
-                const auto start = Clock::now();
-                index->add_document(90'000'000ull + static_cast<lsi::DocumentId>(probe), word);
-                while (!stop.load() && index->search(word, 1).hits.empty()) {
-                    std::this_thread::sleep_for(1ms);
-                }
-                if (measuring.load()) {
-                    visibility_ms.push_back(std::chrono::duration<double, std::milli>(Clock::now() - start).count());
-                }
-                std::this_thread::sleep_for(50ms);
-            }
-        });
+        threads.emplace_back([&state] { probe_loop(state); });
     }
-    threads.emplace_back([&] {  // samples how many snapshots exist
-        while (!stop.load()) {
-            const std::size_t alive = lsi::Snapshot::alive_count();
-            if (measuring.load() && alive > max_snapshots.load()) max_snapshots = alive;
-            std::this_thread::sleep_for(200us);
-        }
-    });
 
     std::this_thread::sleep_for(1s);  // warm-up
-    const std::uint64_t merges_at_start = cow_index != nullptr ? cow_index->merges_completed() : 0;
-    measuring = true;
+    const std::uint64_t merges_at_start = state.cow_index != nullptr ? state.cow_index->merges_completed() : 0;
+    lsi::Snapshot::reset_max_alive_count();  // exact maximum from here on (no sampling)
+    state.measuring = true;
     const auto measure_start = Clock::now();
     std::this_thread::sleep_for(std::chrono::duration<double>(options.seconds));
-    measuring = false;
+    state.measuring = false;
     const double elapsed = std::chrono::duration<double>(Clock::now() - measure_start).count();
-    stop = true;
+    state.stop = true;
     for (auto& thread : threads) thread.join();
-
-    RunResult result;
-    std::vector<double> all_latencies, all_merge_latencies;
-    for (auto& list : latencies) all_latencies.insert(all_latencies.end(), list.begin(), list.end());
-    for (auto& list : merge_latencies) all_merge_latencies.insert(all_merge_latencies.end(), list.begin(), list.end());
-    result.queries_per_second = static_cast<double>(all_latencies.size()) / elapsed;
-    result.p50_microseconds = percentile(all_latencies, 0.50);
-    result.p99_microseconds = percentile(all_latencies, 0.99);
-    result.searches_during_merge = static_cast<double>(all_merge_latencies.size());
-    result.p99_during_merge_microseconds = percentile(all_merge_latencies, 0.99);
-    result.writes_per_second = static_cast<double>(writes.load()) / elapsed;
-    result.merges = cow_index != nullptr ? static_cast<double>(cow_index->merges_completed() - merges_at_start) : 0;
-    result.visibility_p50_ms = percentile(visibility_ms, 0.50);
-    result.visibility_p99_ms = percentile(visibility_ms, 0.99);
-    result.visibility_max_ms = visibility_ms.empty() ? 0 : *std::max_element(visibility_ms.begin(), visibility_ms.end());
-    result.max_snapshots_alive = static_cast<double>(max_snapshots.load());
-    (void)merges_before;
-    return result;
+    return summarize(state, elapsed, merges_at_start);
 }
 
 // Runs a configuration --repeat times and returns the median of each number.
@@ -404,6 +506,7 @@ RunResult run_median(const Options& options, const RunConfig& config) {
     RunResult summary;
     for (double RunResult::*field :
          {&RunResult::queries_per_second, &RunResult::p50_microseconds, &RunResult::p99_microseconds,
+          &RunResult::p99_one_word_microseconds, &RunResult::p99_two_words_microseconds,
           &RunResult::p99_during_merge_microseconds, &RunResult::searches_during_merge,
           &RunResult::writes_per_second, &RunResult::merges, &RunResult::visibility_p50_ms,
           &RunResult::visibility_p99_ms, &RunResult::visibility_max_ms, &RunResult::max_snapshots_alive}) {
@@ -429,24 +532,54 @@ void suite_scaling(const Options& options) {
     std::printf("\n");
 }
 
+// The versions are run in alternating order inside each repeat, so heat
+// does not always fall on the same one; then the medians are printed.
 void suite_indexers(const Options& options) {
+    const std::vector<std::string> implementations = {"cow", "rwlock", "rwlock-noturnstile"};
+    const std::vector<int> indexer_counts = {0, 1, 4};
+
+    std::map<std::pair<std::string, int>, std::vector<RunResult>> runs;
+    Options one_run = options;
+    one_run.repeat = 1;
+    for (int repeat = 0; repeat < options.repeat; ++repeat) {
+        for (int indexers : indexer_counts) {
+            for (const std::string& implementation : implementations) {
+                runs[{implementation, indexers}].push_back(
+                    run_median(one_run, RunConfig{implementation, 8, indexers, false}));
+            }
+        }
+    }
+    auto median_of = [](const std::vector<RunResult>& results, double RunResult::*field) {
+        std::vector<double> values;
+        for (const RunResult& result : results) values.push_back(result.*field);
+        return median(values);
+    };
+
     std::printf("## Searches with indexers running (8 searchers, %.0f changes/s per indexer)\n\n",
                 options.write_rate);
-    std::printf("| version | indexers | queries/s | %% of 0 indexers | p50 (us) | p99 (us) | changes/s |\n");
-    std::printf("|---|---|---|---|---|---|---|\n");
-    for (const std::string implementation : {"cow", "rwlock"}) {
-        double without_indexers = 0;
-        for (int indexers : {0, 1, 4}) {
-            const RunResult result = run_median(options, RunConfig{implementation, 8, indexers, false});
-            if (indexers == 0) without_indexers = result.queries_per_second;
-            std::printf("| %s | %d | %.0f | %.0f%% | %.1f | %.1f | %.0f |\n", display_name(implementation),
-                        indexers, result.queries_per_second,
-                        without_indexers > 0 ? 100.0 * result.queries_per_second / without_indexers : 0.0,
-                        result.p50_microseconds, result.p99_microseconds, result.writes_per_second);
-            std::fflush(stdout);
+    std::printf("Only the %% column compares the locking strategies: the two versions use\n"
+                "different data structures, so their absolute queries/s also differ without any writer.\n\n");
+    std::printf("| version | indexers | queries/s | %% of 0 indexers | p50 (us) | p99 (us) | "
+                "p99 one-word (us) | p99 two-word (us) | changes/s |\n");
+    std::printf("|---|---|---|---|---|---|---|---|---|\n");
+    for (const std::string& implementation : implementations) {
+        const double without_indexers =
+            median_of(runs[{implementation, 0}], &RunResult::queries_per_second);
+        for (int indexers : indexer_counts) {
+            const auto& results = runs[{implementation, indexers}];
+            const double queries = median_of(results, &RunResult::queries_per_second);
+            std::printf("| %s | %d | %.0f | %.0f%% | %.1f | %.1f | %.1f | %.1f | %.0f |\n",
+                        display_name(implementation), indexers, queries,
+                        without_indexers > 0 ? 100.0 * queries / without_indexers : 0.0,
+                        median_of(results, &RunResult::p50_microseconds),
+                        median_of(results, &RunResult::p99_microseconds),
+                        median_of(results, &RunResult::p99_one_word_microseconds),
+                        median_of(results, &RunResult::p99_two_words_microseconds),
+                        median_of(results, &RunResult::writes_per_second));
         }
     }
     std::printf("\n");
+    std::fflush(stdout);
 }
 
 void suite_merge(const Options& options) {
@@ -458,50 +591,63 @@ void suite_merge(const Options& options) {
     std::printf("| p99 latency, searches started during a merge | %.1f us |\n", result.p99_during_merge_microseconds);
     std::printf("| searches started during a merge | %.0f |\n", result.searches_during_merge);
     std::printf("| merges during the measured %.0f s | %.0f |\n", options.seconds, result.merges);
-    std::printf("| new document searchable after: p50 / p99 / max | %.0f / %.0f / %.0f ms |\n",
+    std::printf("| new document searchable after: p50 / p99 / max (random probe times) | %.0f / %.0f / %.0f ms |\n",
                 result.visibility_p50_ms, result.visibility_p99_ms, result.visibility_max_ms);
-    std::printf("| most snapshots alive at once | %.0f |\n\n", result.max_snapshots_alive);
+    std::printf("| most snapshots alive at once (exact, counted at creation) | %.0f |\n\n", result.max_snapshots_alive);
 }
 
-// Memory used by the loaded index: resident memory after loading minus
-// before. Run once per process (--impl), because freed memory is not
+// Memory used by the loaded index: heap bytes in use after loading minus
+// before (after merges have settled). Resident memory is shown too, for
+// comparison. Run once per process (--impl), because freed memory is not
 // always given back to the system.
 void suite_memory(const Options& options) {
-    const double before = resident_memory_bytes();
+    const double heap_before = heap_bytes_in_use();
+    const double resident_before = resident_memory_bytes();
     std::unique_ptr<lsi::SearchIndex> index = make_index(options.implementation);
     load_documents(*index, options.documents);
-    std::this_thread::sleep_for(500ms);
-    const double after = resident_memory_bytes();
-    const double megabytes = (after - before) / (1024.0 * 1024.0);
-    std::printf("| %s | %zu documents | %.0f MB | %.0f bytes per document |\n", display_name(options.implementation),
-                options.documents, megabytes, (after - before) / static_cast<double>(options.documents));
+    wait_for_merges_to_settle(*index);
+    const double heap = heap_bytes_in_use() - heap_before;
+    const double resident = resident_memory_bytes() - resident_before;
+    std::printf("| %s | %zu | %.0f MB | %.0f bytes | %.0f MB |\n", display_name(options.implementation),
+                options.documents, heap / (1024.0 * 1024.0), heap / static_cast<double>(options.documents),
+                resident / (1024.0 * 1024.0));
 }
 
 // Correctness under load: the checked workload and the marker workload
-// from the tests, run again and again for --seconds per version.
+// from the tests, run again and again for --seconds per version. The
+// copy-on-write index refreshes every 2 ms here (as in the tests), and the
+// report says how much was really covered: results with hits, and how
+// many different versions were checked.
 void suite_correctness(const Options& options) {
     std::printf("## Correctness under concurrency (%.0f s per version)\n\n", options.seconds);
-    std::printf("| version | checked searches | wrong | marker searches | torn |\n|---|---|---|---|---|\n");
+    std::printf("| version | checked searches | with hits | versions checked | wrong | "
+                "marker searches | torn | duplicated |\n|---|---|---|---|---|---|---|---|\n");
     for (const std::string implementation : {"cow", "rwlock", "naive"}) {
-        std::uint64_t checked = 0, wrong = 0, marker_searches = 0, torn = 0;
+        std::uint64_t checked = 0, non_empty = 0, versions = 0, wrong = 0;
+        std::uint64_t marker_searches = 0, torn = 0, duplicated = 0;
         const auto end = Clock::now() + std::chrono::duration<double>(options.seconds);
         do {
             {
-                auto index = make_index(implementation);
+                auto index = make_index(implementation, 2ms);
                 const lsi::CheckReport report = lsi_test::run_checked_workload(*index, {});
                 checked += report.checked;
+                non_empty += report.non_empty;
+                versions += report.distinct_versions;  // each run has its own versions
                 wrong += report.wrong;
             }
             {
-                auto index = make_index(implementation);
+                auto index = make_index(implementation, 1ms);
                 const lsi_test::MarkerReport report = lsi_test::run_marker_workload(*index, 3000, 8);
                 marker_searches += report.searches;
                 torn += report.torn;
+                duplicated += report.duplicated;
             }
         } while (Clock::now() < end);
-        std::printf("| %s | %llu | %llu | %llu | %llu |\n", display_name(implementation),
-                    static_cast<unsigned long long>(checked), static_cast<unsigned long long>(wrong),
-                    static_cast<unsigned long long>(marker_searches), static_cast<unsigned long long>(torn));
+        std::printf("| %s | %llu | %llu | %llu | %llu | %llu | %llu | %llu |\n", display_name(implementation),
+                    static_cast<unsigned long long>(checked), static_cast<unsigned long long>(non_empty),
+                    static_cast<unsigned long long>(versions), static_cast<unsigned long long>(wrong),
+                    static_cast<unsigned long long>(marker_searches), static_cast<unsigned long long>(torn),
+                    static_cast<unsigned long long>(duplicated));
         std::fflush(stdout);
     }
     std::printf("\n");

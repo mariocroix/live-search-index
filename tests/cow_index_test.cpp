@@ -244,3 +244,109 @@ TEST(CowIndex, ManyWritersAndSearchersTogether) {
     std::printf("[ info ] %ld searches, up to %zu distinct versions seen by one searcher, %zu segments\n",
                 searches_done.load(), most_versions_seen, index.current_snapshot()->segments().size());
 }
+
+// ------------------------------------------------------ options and failures
+
+TEST(CowIndex, RejectsOptionsThatWouldMisbehave) {
+    CowIndexOptions no_segments;
+    no_segments.max_segments = 0;  // used to make the merger loop forever
+    EXPECT_THROW(CowIndex{no_segments}, std::invalid_argument);
+
+    CowIndexOptions one_segment;
+    one_segment.max_segments = 1;
+    EXPECT_THROW(CowIndex{one_segment}, std::invalid_argument);
+
+    CowIndexOptions no_interval;
+    no_interval.refresh_interval = 0ms;
+    EXPECT_THROW(CowIndex{no_interval}, std::invalid_argument);
+
+    CowIndexOptions no_room;
+    no_room.max_pending_changes = 0;
+    EXPECT_THROW(CowIndex{no_room}, std::invalid_argument);
+}
+
+// A refresh that throws (here: the test hook, standing in for bad_alloc)
+// must not lose the changes: the waiter gets the error, the batch goes back
+// to the pending list, and the next refresh publishes it.
+TEST(CowIndex, FailedRefreshIsReportedAndRetriedWithoutLosingChanges) {
+    std::atomic<bool> fail_next{true};
+    CowIndexOptions options = manual_refresh();
+    options.before_publish = [&](Version) {
+        if (fail_next.exchange(false)) throw std::runtime_error("simulated failure");
+    };
+    CowIndex index(options);
+
+    index.add_document(1, "queue");
+    const SequenceNumber second = index.add_document(2, "queue");
+    EXPECT_THROW(index.wait_until_visible(second), std::runtime_error);
+    EXPECT_EQ(index.refresh_failures(), 1u);
+    EXPECT_EQ(index.search("queue", 10).version, 0u);  // nothing was published
+
+    const SequenceNumber third = index.add_document(3, "queue");  // arrives after the failure
+    index.wait_until_visible(third);                              // retried: now it works
+    const SearchResult result = index.search("queue", 10);
+    EXPECT_EQ(result.version, 3u);
+    EXPECT_EQ(ids_of(result.hits), (std::vector<DocumentId>{1, 2, 3}));
+}
+
+// With room for only 2 pending changes and no automatic refresh, the third
+// writer must ask for a refresh and continue -- not wait forever.
+TEST(CowIndex, FullPendingListMakesTheWriterWaitForARefreshNotForever) {
+    CowIndexOptions options = manual_refresh();
+    options.max_pending_changes = 2;
+    CowIndex index(options);
+
+    index.add_document(1, "queue");
+    index.add_document(2, "queue");
+    Background<SequenceNumber> third([&] { return index.add_document(3, "queue"); });
+    ASSERT_TRUE(third.wait_for(5000ms)) << "the writer was never let through";
+    EXPECT_EQ(third.result(), 3u);
+    // The full list was published to make room.
+    EXPECT_TRUE(wait_until([&] { return index.search("queue", 10).version >= 2; }, 5000ms));
+    index.wait_until_visible(3);
+    EXPECT_EQ(index.search("queue", 10).hits.size(), 3u);
+}
+
+// --------------------------------------------- old versions are freed (claim d)
+
+TEST(CowIndex, OldSnapshotIsFreedWhenTheLastUserLetsGo) {
+    CowIndexOptions options = manual_refresh();
+    options.enable_merging = false;  // the merger also holds snapshots for a moment
+    CowIndex index(options);
+    index.wait_until_visible(index.add_document(1, "queue"));
+    ASSERT_TRUE(wait_until([] { return lsi::Snapshot::alive_count() == 1; }, 5000ms));
+
+    std::shared_ptr<const lsi::Snapshot> held = index.current_snapshot();  // like a long search
+    index.wait_until_visible(index.add_document(2, "queue"));
+    EXPECT_EQ(lsi::Snapshot::alive_count(), 2u);  // version 1 kept alive by `held`
+    EXPECT_EQ(held->version(), 1u);
+
+    held.reset();  // the "search" ends
+    EXPECT_EQ(lsi::Snapshot::alive_count(), 1u);
+}
+
+TEST(CowIndex, OnlyTheCurrentSnapshotIsLeftAfterABusyRun) {
+    CowIndexOptions options;
+    options.refresh_interval = 2ms;
+    options.max_segments = 3;  // many merges too
+    CowIndex index(options);
+
+    lsi::Snapshot::reset_max_alive_count();
+    lsi_test::run_together_within(60, 6, [&](int thread_index) {
+        for (int step = 0; step < 500; ++step) {
+            if (thread_index < 2) {
+                index.update_document(static_cast<DocumentId>(step % 50), "queue " + std::to_string(step));
+                std::this_thread::sleep_for(100us);
+            } else {
+                index.search("queue", 10);
+            }
+        }
+    });
+    index.wait_until_visible(1000);
+    // When nobody searches and the merger is idle, only the current one is alive.
+    const bool settled = wait_until(
+        [&] { return !index.merge_in_progress() && lsi::Snapshot::alive_count() == 1; }, 5000ms);
+    EXPECT_TRUE(settled) << lsi::Snapshot::alive_count() << " snapshots still alive";
+    std::printf("[ info ] at most %zu snapshots alive at once during the run\n",
+                lsi::Snapshot::max_alive_count());
+}

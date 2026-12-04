@@ -1,7 +1,7 @@
 #!/bin/bash
 # Runs every benchmark and saves the results in docs/results/.
 #
-# Before running: plug the laptop in, close other apps. Takes about 15
+# Before running: plug the laptop in, close other apps. Takes about 20
 # minutes. Each configuration runs 5 times (median reported) with a pause
 # in between so a fanless laptop does not slow down from heat.
 #
@@ -27,8 +27,11 @@ OUT="docs/results/results-$(date +%Y-%m-%d-%H%M).md"
     "$BENCH" --suite machine "$@"
     echo "## Memory after loading the documents"
     echo
-    echo "| version | documents | memory | per document |"
-    echo "|---|---|---|---|"
+    echo "Heap bytes in use (malloc statistics) after loading, minus before;"
+    echo "resident memory (RSS) growth shown for comparison only."
+    echo
+    echo "| version | documents | heap in use | per document | RSS growth |"
+    echo "|---|---|---|---|---|"
     # One process per version: freed memory is not always given back to
     # the system, so measuring both in one process would be wrong.
     "$BENCH" --suite memory --impl cow "$@"

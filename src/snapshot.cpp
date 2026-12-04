@@ -3,7 +3,6 @@
 #include "lsi/tokenizer.hpp"
 
 #include <algorithm>
-#include <optional>
 #include <stdexcept>
 #include <unordered_map>
 
@@ -65,7 +64,12 @@ Snapshot::Snapshot(std::vector<SegmentView> segments, Version version)
     for (const SegmentView& view : segments_) {
         live_document_count_ += view.live_document_count();
     }
-    alive_count_.fetch_add(1);
+    // Raise the maximum with compare-and-swap: if another thread raised it
+    // in between, `seen` is reloaded and we try again only if still higher.
+    const std::size_t now_alive = alive_count_.fetch_add(1) + 1;
+    std::size_t seen = max_alive_count_.load();
+    while (now_alive > seen && !max_alive_count_.compare_exchange_weak(seen, now_alive)) {
+    }
 }
 
 Snapshot::~Snapshot() { alive_count_.fetch_sub(1); }
@@ -93,14 +97,12 @@ std::shared_ptr<const Snapshot> Snapshot::with_changes(const std::vector<Change>
     }
 
     // -- 1. The final state of every touched id: the last change wins.
-    //       A text = the document exists after this batch; nullopt = it does not.
-    std::unordered_map<DocumentId, std::optional<std::string>> final_text_by_id;
+    //       A text = the document exists after this batch; nullptr = it does
+    //       not. Pointers into `changes`: no text is copied here.
+    std::unordered_map<DocumentId, const std::string*> final_text_by_id;
     for (const Change& change : changes) {
-        if (change.kind == ChangeKind::remove) {
-            final_text_by_id[change.document_id] = std::nullopt;
-        } else {
-            final_text_by_id[change.document_id] = change.text;
-        }
+        final_text_by_id[change.document_id] =
+            change.kind == ChangeKind::remove ? nullptr : &change.text;
     }
 
     // -- 2. Every touched id that is live now must be deleted where it lives:
@@ -137,9 +139,10 @@ std::shared_ptr<const Snapshot> Snapshot::with_changes(const std::vector<Change>
 
     // -- 3. One new segment with the texts that exist after this batch.
     std::vector<Document> new_documents;
-    for (auto& [document_id, final_text] : final_text_by_id) {
-        if (final_text.has_value()) {
-            new_documents.push_back(Document{document_id, *final_text});
+    new_documents.reserve(final_text_by_id.size());
+    for (const auto& [document_id, final_text] : final_text_by_id) {
+        if (final_text != nullptr) {
+            new_documents.push_back(Document{document_id, *final_text});  // the one copy
         }
     }
     if (!new_documents.empty()) {
@@ -264,12 +267,8 @@ SearchResult Snapshot::search(std::string_view query, std::size_t k) const {
     // always among the per-segment top k.
     std::vector<SearchHit> candidates;
     for (const SegmentView& view : segments_) {
-        std::vector<Match> matches = view.segment->find_all(words);
-        matches.erase(std::remove_if(matches.begin(), matches.end(),
-                                     [&view](const Match& match) {
-                                         return view.deleted->count(match.document_id) != 0;
-                                     }),
-                      matches.end());
+        const DeletedSet* skip = view.deleted->empty() ? nullptr : view.deleted.get();
+        const std::vector<Match> matches = view.segment->find_all(words, skip);
         std::vector<SearchHit> segment_hits = rank_top_k(matches, word_weights, k);
         candidates.insert(candidates.end(), segment_hits.begin(), segment_hits.end());
     }

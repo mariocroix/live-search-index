@@ -7,7 +7,9 @@
 //   - A word is a run of letters and digits. ASCII A-Z is lowercased.
 //   - Bytes >= 128 (the parts of UTF-8 characters such as 'é' or Armenian
 //     letters) count as letters and are kept as they are; they are NOT
-//     lowercased (only ASCII is).
+//     lowercased (only ASCII is). Exception: a short list of Unicode
+//     punctuation and spaces (no-break space, « », – —, curly quotes, …,
+//     and the Armenian ։ ՝ ՞ ՜) separates words, like ASCII punctuation.
 //   - A hyphen is kept only BETWEEN two letters/digits: "lock-free" and
 //     "alpha-5" are one word each; "-x", "x-" and "a--b" are not joined.
 //   - Everything else (spaces, punctuation, '+', '_', ...) separates words.

@@ -1,14 +1,14 @@
 #pragma once
 // The interface every version of the index implements:
-//   - CowIndex      copy-on-write snapshots (the main one, Part 3)
-//   - RwLockIndex   one index behind a readers-writer lock (Part 5)
-//   - NaiveIndex    changed in place, no protection: broken on purpose (Part 5)
+//   - CowIndex      copy-on-write snapshots (the main one)
+//   - RwLockIndex   one index behind a readers-writer lock (for comparison)
+//   - NaiveIndex    changed in place step by step: wrong on purpose
 // Tests and benchmarks are written once, against this interface (Strategy
-// pattern, Day 1).
+// pattern). It depends only on the result types, not on any implementation.
 //
 // Names follow the project style: add_document is the brief's addDocument.
 
-#include "lsi/snapshot.hpp"
+#include "lsi/search_result.hpp"
 #include "lsi/types.hpp"
 
 #include <cstddef>

@@ -46,6 +46,10 @@ Implementation copy_on_write() {
 Implementation readers_writer() {
     return {"ReadersWriterLock", [] { return std::unique_ptr<SearchIndex>(std::make_unique<lsi::RwLockIndex>()); }};
 }
+Implementation readers_writer_without_turnstile() {
+    return {"ReadersWriterLockNoTurnstile",
+            [] { return std::unique_ptr<SearchIndex>(std::make_unique<lsi::RwLockIndex>(false)); }};
+}
 Implementation naive() {
     return {"Naive", [] { return std::unique_ptr<SearchIndex>(std::make_unique<lsi::NaiveIndex>()); }};
 }
@@ -63,7 +67,9 @@ void PrintTo(const Implementation& implementation, std::ostream* output) {
 
 class EveryIndex : public testing::TestWithParam<Implementation> {};
 
-INSTANTIATE_TEST_SUITE_P(All, EveryIndex, testing::Values(copy_on_write(), readers_writer(), naive()),
+INSTANTIATE_TEST_SUITE_P(All, EveryIndex,
+                         testing::Values(copy_on_write(), readers_writer(),
+                                         readers_writer_without_turnstile(), naive()),
                          name_of);
 
 TEST_P(EveryIndex, WorkedExampleScores) {
@@ -126,23 +132,30 @@ INSTANTIATE_TEST_SUITE_P(Correct, CorrectIndex, testing::Values(copy_on_write(),
 TEST_P(CorrectIndex, EverySearchIsExactlyRightForItsVersion) {
     const auto index = GetParam().make();
     const lsi::CheckReport report = lsi_test::run_checked_workload(*index, {});
-    std::printf("[ info ] %s: checked %llu, wrong %llu\n", GetParam().name.c_str(),
-                static_cast<unsigned long long>(report.checked),
+    std::printf("[ info ] %s: checked %llu (%llu non-empty, %llu versions), wrong %llu\n",
+                GetParam().name.c_str(), static_cast<unsigned long long>(report.checked),
+                static_cast<unsigned long long>(report.non_empty),
+                static_cast<unsigned long long>(report.distinct_versions),
                 static_cast<unsigned long long>(report.wrong));
     for (const auto& error : report.first_errors) std::printf("[ error ] %s\n", error.c_str());
     EXPECT_EQ(report.wrong, 0u);
     EXPECT_EQ(report.history_timeouts, 0u);
+    // The check must have covered something: many versions, real hits.
     EXPECT_GT(report.checked, 100u);
+    EXPECT_GT(report.non_empty, 100u);
+    EXPECT_GE(report.distinct_versions, 20u);
 }
 
 TEST_P(CorrectIndex, MarkerIsNeverTorn) {
     const auto index = GetParam().make();
     const lsi_test::MarkerReport report = lsi_test::run_marker_workload(*index, 3000, 4);
-    std::printf("[ info ] %s: %llu searches, %llu found the real pair, %llu torn\n",
+    std::printf("[ info ] %s: %llu searches, %llu found the real pair, %llu torn, %llu duplicated\n",
                 GetParam().name.c_str(), static_cast<unsigned long long>(report.searches),
                 static_cast<unsigned long long>(report.matched),
-                static_cast<unsigned long long>(report.torn));
+                static_cast<unsigned long long>(report.torn),
+                static_cast<unsigned long long>(report.duplicated));
     EXPECT_EQ(report.torn, 0u);
+    EXPECT_EQ(report.duplicated, 0u);
     EXPECT_GT(report.matched, 0u);
 }
 

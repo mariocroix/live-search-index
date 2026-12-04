@@ -61,7 +61,8 @@ public:
     // Builds one segment from the live documents of several segments: copies
     // every posting whose document is not deleted, then sorts each list.
     // The texts are not needed. Used by the background merger.
-    // Precondition: a live id is in at most one part.
+    // Precondition: a live id is in at most one part (checked; throws
+    // std::invalid_argument otherwise, like build()).
     static Segment merge(const std::vector<SegmentPart>& parts);
 
     // Copying a whole index by accident would be slow: only moves allowed.
@@ -77,8 +78,11 @@ public:
     std::size_t document_frequency(const std::string& word) const;
 
     // The documents of this segment that contain EVERY word of `words`,
-    // sorted by document id. An empty `words` matches nothing.
-    std::vector<Match> find_all(const std::vector<std::string>& words) const;
+    // sorted by document id. An empty `words` matches nothing. Documents in
+    // `skip` (if given: the deleted ids) are left out before any work is
+    // done for them.
+    std::vector<Match> find_all(const std::vector<std::string>& words,
+                                const std::unordered_set<DocumentId>* skip = nullptr) const;
 
     // The words of one document of this segment, as pointers to the words
     // stored in this segment (empty if the id is not here). Lets the

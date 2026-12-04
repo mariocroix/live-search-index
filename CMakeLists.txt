@@ -42,6 +42,14 @@ add_library(lsi_compile_options INTERFACE)
 target_compile_options(lsi_compile_options INTERFACE
         $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -Wshadow -Wconversion>)
 
+# The checker compares scores bit for bit with a brute-force search. That
+# only works if `score += tf * idf` is rounded the same way everywhere, so
+# fusing it into one multiply-add instruction (FMA) is turned off: Clang
+# does it by default on ARM64 (the M1), and only sometimes, depending on
+# how the code is optimized.
+target_compile_options(lsi_compile_options INTERFACE
+        $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-ffp-contract=off>)
+
 if(LSI_SANITIZER STREQUAL "thread")
     target_compile_options(lsi_compile_options INTERFACE -fsanitize=thread -fno-omit-frame-pointer -g)
     target_link_options(lsi_compile_options INTERFACE -fsanitize=thread)
@@ -74,6 +82,14 @@ target_link_libraries(lsi PUBLIC Threads::Threads lsi_compile_options)
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
+# Test helpers (tests/support/): the workloads, the brute-force search and
+# the concurrency helpers. Used by the tests AND by the benchmark's
+# correctness suite, so it is a target of its own rather than a path that
+# the benchmark reaches into.
+add_library(lsi_test_support INTERFACE)
+target_include_directories(lsi_test_support INTERFACE ${PROJECT_SOURCE_DIR}/tests)
+target_link_libraries(lsi_test_support INTERFACE lsi)
+
 if(LSI_BUILD_TESTS)
     enable_testing()
     add_subdirectory(tests)

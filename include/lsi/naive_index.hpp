@@ -12,7 +12,16 @@
 //
 // A search also reads its words one at a time, so it can mix states.
 // This shows why each piece being thread-safe does not make the whole
-// update atomic. Used to demonstrate torn results in tests and benchmarks.
+// update atomic (a race condition, even though there is no data race).
+//
+// Two kinds of wrong results come out of it:
+//   - torn reads (above): a search sees half of an update;
+//   - lost updates: two writers updating the SAME id both read its old
+//     words at the start, so a posting can be left behind for good, and
+//     the index stays wrong even after the writers stop.
+// Also, a change's number is given out before the change is applied, so
+// "version V" does not even mean "changes 1..V are applied".
+// Used to demonstrate these failures in tests and benchmarks.
 
 #include "lsi/mutable_index.hpp"
 #include "lsi/search_index.hpp"

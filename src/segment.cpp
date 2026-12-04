@@ -64,6 +64,12 @@ Segment Segment::merge(const std::vector<SegmentPart>& parts) {
     }
 
     std::sort(merged.document_ids_.begin(), merged.document_ids_.end());
+    const auto first_duplicate = std::adjacent_find(merged.document_ids_.begin(),
+                                                    merged.document_ids_.end());
+    if (first_duplicate != merged.document_ids_.end()) {
+        throw std::invalid_argument("Segment::merge: live document id " +
+                                    std::to_string(*first_duplicate) + " is in two parts");
+    }
     for (auto& [word, postings_list] : merged.postings_by_word_) {
         std::sort(postings_list.begin(), postings_list.end(),
                   [](const Posting& left, const Posting& right) {
@@ -116,7 +122,12 @@ bool Segment::contains(DocumentId document_id) const {
     return std::binary_search(document_ids_.begin(), document_ids_.end(), document_id);
 }
 
-std::vector<Match> Segment::find_all(const std::vector<std::string>& words) const {
+// Walks the shortest postings list; each candidate is looked up in the
+// other lists (binary search from a cursor that only moves forward). The
+// term frequencies are collected in one reused buffer, and a Match (with
+// its own vector) is created only for a document that matches every word.
+std::vector<Match> Segment::find_all(const std::vector<std::string>& words,
+                                     const std::unordered_set<DocumentId>* skip) const {
     std::vector<Match> matches;
     if (words.empty()) {
         return matches;
@@ -133,7 +144,6 @@ std::vector<Match> Segment::find_all(const std::vector<std::string>& words) cons
         postings_lists.push_back(postings_list);
     }
 
-    // Walk the SHORTEST list; every candidate must be found in all others.
     // word_order lists the word indexes from the shortest list to the longest.
     std::vector<std::size_t> word_order(words.size());
     std::iota(word_order.begin(), word_order.end(), std::size_t{0});
@@ -146,18 +156,19 @@ std::vector<Match> Segment::find_all(const std::vector<std::string>& words) cons
     // cursors[i]: where to continue searching in postings_lists[i]. Candidates
     // only grow, so a cursor never has to move back.
     std::vector<std::size_t> cursors(words.size(), 0);
+    std::vector<std::uint32_t> term_frequencies(words.size(), 0);  // reused for every candidate
 
     for (const Posting& candidate : shortest_list) {
-        Match match{candidate.document_id, std::vector<std::uint32_t>(words.size(), 0)};
-        match.term_frequencies[word_order.front()] = candidate.term_frequency;
+        if (skip != nullptr && skip->count(candidate.document_id) != 0) {
+            continue;
+        }
+        term_frequencies[word_order.front()] = candidate.term_frequency;
 
         bool found_in_every_list = true;
         for (std::size_t order_index = 1; order_index < word_order.size(); ++order_index) {
             const std::size_t word_index = word_order[order_index];
             const std::vector<Posting>& postings_list = *postings_lists[word_index];
 
-            // Binary search from the cursor: skips long runs of
-            // non-matching ids in one step.
             const auto search_from =
                 postings_list.begin() + static_cast<std::ptrdiff_t>(cursors[word_index]);
             const auto found = std::lower_bound(
@@ -172,11 +183,11 @@ std::vector<Match> Segment::find_all(const std::vector<std::string>& words) cons
                 found_in_every_list = false;
                 break;
             }
-            match.term_frequencies[word_index] = found->term_frequency;
+            term_frequencies[word_index] = found->term_frequency;
         }
 
         if (found_in_every_list) {
-            matches.push_back(std::move(match));
+            matches.push_back(Match{candidate.document_id, term_frequencies});
         }
     }
     return matches;

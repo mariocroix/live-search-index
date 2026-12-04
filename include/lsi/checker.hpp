@@ -6,12 +6,13 @@
 #include "lsi/bounded_blocking_queue.hpp"
 #include "lsi/change_history.hpp"
 #include "lsi/scoring.hpp"
-#include "lsi/snapshot.hpp"
+#include "lsi/search_result.hpp"
 
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -40,6 +41,10 @@ struct CheckReport {
     std::uint64_t wrong = 0;             // results that were not exactly right
     std::uint64_t skipped = 0;           // not checked because the checker was busy
     std::uint64_t history_timeouts = 0;  // the version never got completely recorded
+    // How much the checks really covered: an exact result on an empty
+    // index or on one single version proves little.
+    std::uint64_t non_empty = 0;          // checked results with at least one hit
+    std::uint64_t distinct_versions = 0;  // different versions among the checked results
     std::vector<std::string> first_errors;  // the first few wrong results, described
 };
 
@@ -57,7 +62,7 @@ public:
     void submit(SearchSample sample);
 
     // Stops taking results, checks the ones still in the queue, and returns
-    // the report.
+    // the report. Can be called more than once (later calls return the same report).
     CheckReport finish();
 
 private:
@@ -67,6 +72,7 @@ private:
     BoundedBlockingQueue<SearchSample> samples_;
     std::atomic<std::uint64_t> skipped_{0};
     CheckReport report_;  // only the checker thread writes it
+    std::set<Version> versions_checked_;  // only the checker thread touches it
     std::thread thread_;  // declared last so it starts after the members above exist
 };
 

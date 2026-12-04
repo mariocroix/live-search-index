@@ -171,6 +171,21 @@ TEST(Checker, CheckerThreadReportsWrongResults) {
     std::printf("[ info ] example error: %s\n", report.first_errors[0].c_str());
 }
 
+TEST(Checker, ReportsWhatItCoveredAndCanFinishTwice) {
+    ChangeHistory history;
+    record_example(history);
+    lsi::CheckerThread checker(history);
+    checker.submit(lsi::SearchSample{"queue", 10, {lsi::brute_force_search_at(history, 3, "queue", 10), 3}});
+    checker.submit(lsi::SearchSample{"queue", 10, {lsi::brute_force_search_at(history, 5, "queue", 10), 5}});
+    checker.submit(lsi::SearchSample{"missing", 10, {{}, 5}});
+
+    const lsi::CheckReport report = checker.finish();
+    EXPECT_EQ(report.checked, 3u);
+    EXPECT_EQ(report.non_empty, 2u);         // "missing" has no hits
+    EXPECT_EQ(report.distinct_versions, 2u);  // versions 3 and 5
+    EXPECT_EQ(checker.finish().checked, 3u);  // a second finish() is harmless
+}
+
 // --------------------------------------------------- the copy-on-write index
 
 TEST(Checker, CowIndexIsAlwaysExactlyRight) {
@@ -180,14 +195,18 @@ TEST(Checker, CowIndexIsAlwaysExactlyRight) {
 
     const lsi::CheckReport report = lsi_test::run_checked_workload(index, {});
 
-    std::printf("[ info ] checked %llu, wrong %llu, skipped %llu\n",
+    std::printf("[ info ] checked %llu (%llu non-empty, %llu versions), wrong %llu, skipped %llu\n",
                 static_cast<unsigned long long>(report.checked),
+                static_cast<unsigned long long>(report.non_empty),
+                static_cast<unsigned long long>(report.distinct_versions),
                 static_cast<unsigned long long>(report.wrong),
                 static_cast<unsigned long long>(report.skipped));
     for (const auto& error : report.first_errors) std::printf("[ error ] %s\n", error.c_str());
     EXPECT_EQ(report.wrong, 0u);
     EXPECT_EQ(report.history_timeouts, 0u);
     EXPECT_GT(report.checked, 100u);
+    EXPECT_GT(report.non_empty, 100u);
+    EXPECT_GE(report.distinct_versions, 20u);
 }
 
 TEST(Checker, CowIndexMarkerIsNeverTorn) {
@@ -197,10 +216,12 @@ TEST(Checker, CowIndexMarkerIsNeverTorn) {
 
     const lsi_test::MarkerReport report = lsi_test::run_marker_workload(index, 3000, 4);
 
-    std::printf("[ info ] %llu searches, %llu found the real pair, %llu torn\n",
+    std::printf("[ info ] %llu searches, %llu found the real pair, %llu torn, %llu duplicated\n",
                 static_cast<unsigned long long>(report.searches),
                 static_cast<unsigned long long>(report.matched),
-                static_cast<unsigned long long>(report.torn));
+                static_cast<unsigned long long>(report.torn),
+                static_cast<unsigned long long>(report.duplicated));
     EXPECT_EQ(report.torn, 0u);
+    EXPECT_EQ(report.duplicated, 0u);
     EXPECT_GT(report.matched, 0u) << "the searches never saw the marker: the test checked nothing";
 }

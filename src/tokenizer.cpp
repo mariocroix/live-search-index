@@ -23,6 +23,47 @@ char to_ascii_lowercase(unsigned char byte) {
     return static_cast<char>(byte);
 }
 
+// Non-ASCII punctuation and spaces, as UTF-8 byte sequences. They separate
+// words like ASCII punctuation does (otherwise "lock—free" with an em dash
+// would be ONE word). Every other byte >= 128 is part of a letter.
+constexpr std::string_view unicode_separators[] = {
+    "\xC2\xA0",      // no-break space
+    "\xC2\xAB",      // «
+    "\xC2\xBB",      // »
+    "\xE2\x80\x93",  // – en dash
+    "\xE2\x80\x94",  // — em dash
+    "\xE2\x80\x98",  // ‘
+    "\xE2\x80\x99",  // ’
+    "\xE2\x80\x9C",  // “
+    "\xE2\x80\x9D",  // ”
+    "\xE2\x80\xA6",  // … ellipsis
+    "\xE2\x80\xAF",  // narrow no-break space
+    "\xD5\x9C",      // ՜ Armenian exclamation mark
+    "\xD5\x9D",      // ՝ Armenian comma
+    "\xD5\x9E",      // ՞ Armenian question mark
+    "\xD6\x89",      // ։ Armenian full stop
+};
+
+// Length of the Unicode separator starting at `position`, or 0 if none.
+std::size_t unicode_separator_length(std::string_view text, std::size_t position) {
+    if (static_cast<unsigned char>(text[position]) < 128) {
+        return 0;
+    }
+    for (const std::string_view separator : unicode_separators) {
+        if (text.substr(position, separator.size()) == separator) {
+            return separator.size();
+        }
+    }
+    return 0;
+}
+
+// True if a word continues at `position`: a word byte that does not start
+// a Unicode separator.
+bool word_continues_at(std::string_view text, std::size_t position) {
+    return position < text.size() && is_word_byte(static_cast<unsigned char>(text[position])) &&
+           unicode_separator_length(text, position) == 0;
+}
+
 bool is_whitespace(char character) {
     return character == ' ' || character == '\t' || character == '\n' ||
            character == '\r' || character == '\f' || character == '\v';
@@ -37,17 +78,22 @@ std::vector<std::string> tokenize(std::string_view text) {
     for (std::size_t position = 0; position < text.size(); ++position) {
         const auto byte = static_cast<unsigned char>(text[position]);
 
-        if (is_word_byte(byte)) {
+        if (word_continues_at(text, position)) {
             current_word.push_back(to_ascii_lowercase(byte));
             continue;
         }
 
         const bool hyphen_inside_word =
-            byte == '-' && !current_word.empty() && position + 1 < text.size() &&
-            is_word_byte(static_cast<unsigned char>(text[position + 1]));
+            byte == '-' && !current_word.empty() && word_continues_at(text, position + 1);
         if (hyphen_inside_word) {
             current_word.push_back('-');
             continue;
+        }
+
+        // A multi-byte separator: skip its other bytes too.
+        const std::size_t separator_length = unicode_separator_length(text, position);
+        if (separator_length > 1) {
+            position += separator_length - 1;
         }
 
         if (!current_word.empty()) {

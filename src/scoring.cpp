@@ -1,7 +1,5 @@
 #include "lsi/scoring.hpp"
 
-#include "lsi/tokenizer.hpp"
-
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -46,24 +44,6 @@ std::vector<SearchHit> rank_top_k(const std::vector<Match>& matches,
                       hits.end(), ranks_before);
     hits.resize(result_count);
     return hits;
-}
-
-std::vector<SearchHit> search_single_segment(const Segment& segment, std::string_view query,
-                                             std::size_t k) {
-    const std::vector<std::string> words = parse_query(query);
-    const std::vector<Match> matches = segment.find_all(words);
-    if (matches.empty()) {
-        return {};
-    }
-
-    std::vector<double> word_weights;
-    word_weights.reserve(words.size());
-    for (const std::string& word : words) {
-        // Every word has df >= 1 here: there is at least one match.
-        word_weights.push_back(
-            inverse_document_frequency(segment.document_count(), segment.document_frequency(word)));
-    }
-    return rank_top_k(matches, word_weights, k);
 }
 
 }  // namespace lsi

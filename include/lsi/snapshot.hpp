@@ -17,6 +17,7 @@
 
 #include "lsi/change.hpp"
 #include "lsi/scoring.hpp"
+#include "lsi/search_result.hpp"
 #include "lsi/segment.hpp"
 #include "lsi/types.hpp"
 
@@ -54,11 +55,6 @@ struct SegmentView {
     std::size_t live_document_frequency(const std::string& word) const;
 };
 
-struct SearchResult {
-    std::vector<SearchHit> hits;
-    Version version = 0;  // the version the hits were computed on
-};
-
 class Snapshot {
 public:
     // The empty index: version 0, no segments.
@@ -93,6 +89,11 @@ public:
     // Used by the benchmark to check that old versions are really freed.
     static std::size_t alive_count() { return alive_count_.load(); }
 
+    // The highest alive_count() since the last reset_max_alive_count().
+    // Exact (updated by every constructor), unlike sampling alive_count().
+    static std::size_t max_alive_count() { return max_alive_count_.load(); }
+    static void reset_max_alive_count() { max_alive_count_.store(alive_count_.load()); }
+
     Version version() const { return version_; }
     std::size_t live_document_count() const { return live_document_count_; }
     const std::vector<SegmentView>& segments() const { return segments_; }  // oldest first
@@ -105,6 +106,7 @@ private:
     std::size_t live_document_count_ = 0;
 
     inline static std::atomic<std::size_t> alive_count_{0};
+    inline static std::atomic<std::size_t> max_alive_count_{0};
 };
 
 // Which segments the merger should merge now (empty: nothing to do).
